@@ -26,7 +26,6 @@ import {
 } from '../navigation/reroute-policy';
 import { isNavigationState } from '../navigation/saved-state';
 import {
-  COMMON_CLIPS,
   DEFAULT_CONFIGURATION,
   type LocationReading,
   type NavigationState,
@@ -41,6 +40,12 @@ import {
   TRIP_LOG_SCHEMA_VERSION,
   tripLogFileName,
 } from './trip-log-format';
+import {
+  rerouteDiscardReason,
+  rerouteResultApplies,
+  tripAfterReroute,
+  tripAfterRerouteFailure,
+} from './trip-reroute';
 
 export const TRIP_TASK_NAME = 'cub-navigation-2-trip';
 
@@ -237,48 +242,43 @@ async function reroute(reading: LocationReading, headingDegrees: number | null):
     progress: trip.state.progress,
     previousRouteComputedAt: trip.route.source.computedAt,
   });
+  // try で包むのはルートの計算だけ。計算できた後の失敗（声の準備など）を「計算し直せなかった」にしない
+  let planned: PlannedRoute;
   try {
-    const planned = await planRoute(
+    planned = await planRoute(
       { longitude: reading.longitude, latitude: reading.latitude },
       trip.destination,
       headingDegrees,
     );
-    if (!trip || tripSerial !== serialBefore) {
-      writeLog('reroute-discarded', { reason: trip === null ? 'stopped' : 'replaced' });
+  } catch (error) {
+    if (!rerouteResultApplies(serialBefore, tripSerial, trip)) {
+      writeLog('reroute-discarded', {
+        reason: rerouteDiscardReason(trip),
+        message: String(error),
+      });
       return;
     }
-    const state = initialState(planned.route);
-    // 計算し直したときは「案内を始めます」を鳴らさず、「ルートを計算し直しました」を鳴らす
-    trip = {
-      ...trip,
-      route: planned.route,
-      totalSeconds: planned.totalSeconds,
-      state: { ...state, playedClipIds: [COMMON_CLIPS.start] },
-      reroute: { lastAttemptMilliseconds: reading.timestampMilliseconds, lastAttemptFailed: false },
-      rerouteCount: trip.rerouteCount + 1,
-      lastRerouteFailed: false,
-    };
-    saveRoute();
-    logRoute('reroute', planned, {
-      longitude: reading.longitude,
-      latitude: reading.latitude,
-    });
-    writeLog('reroute', {
-      milliseconds: Date.now() - started,
-      count: trip.rerouteCount,
-      appState: AppState.currentState,
-    });
-    await announce(['common-rerouted']);
-  } catch (error) {
-    if (!trip || tripSerial !== serialBefore) return;
-    trip = {
-      ...trip,
-      reroute: { lastAttemptMilliseconds: reading.timestampMilliseconds, lastAttemptFailed: true },
-      lastRerouteFailed: true,
-    };
+    trip = tripAfterRerouteFailure(trip, reading.timestampMilliseconds);
     writeLog('reroute-error', { message: String(error), appState: AppState.currentState });
     await announce(['common-no-route']);
+    return;
   }
+  if (!rerouteResultApplies(serialBefore, tripSerial, trip)) {
+    writeLog('reroute-discarded', { reason: rerouteDiscardReason(trip) });
+    return;
+  }
+  trip = tripAfterReroute(trip, planned, reading.timestampMilliseconds);
+  saveRoute();
+  logRoute('reroute', planned, {
+    longitude: reading.longitude,
+    latitude: reading.latitude,
+  });
+  writeLog('reroute', {
+    milliseconds: Date.now() - started,
+    count: trip.rerouteCount,
+    appState: AppState.currentState,
+  });
+  await announce(['common-rerouted']);
 }
 
 /** 声を鳴らす。消しているときは鳴らさず、鳴らさなかったことを記録に残す */
