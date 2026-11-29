@@ -17,7 +17,7 @@ import { enqueueClips, prepareAudio } from '../clip-player';
 import { installedOsmDate, readInstalledData } from '../data/manifest';
 import { toLocationReading } from '../location-reading';
 import { closeTripLog, isTripLogOpen, openTripLog, writeLog, writeTripLog } from '../log';
-import { initialState, step } from '../navigation/navigator';
+import { hasArrived, initialState, step } from '../navigation/navigator';
 import {
   DEFAULT_REROUTE_CONFIGURATION,
   EMPTY_REROUTE_HISTORY,
@@ -63,6 +63,8 @@ export type PlannedRoute = {
 
 export type Trip = {
   destination: Coordinate;
+  /** 名前で探して決めたときの目的地の名前（地図を長押しして決めたときは null。Issue #16） */
+  destinationName: string | null;
   route: Route;
   /** Valhalla の見込みの時間（秒）。残りの時間はこれを残りの距離で割り振る */
   totalSeconds: number;
@@ -75,12 +77,16 @@ export type Trip = {
   lastRerouteFailed: boolean;
   /** 走行ごとの記録のファイル名（Documents/logs/ の中。設計書 3.1） */
   logFileName: string | null;
+  /** 案内の声を消している（ナビの判断と記録は続ける。Issue #15） */
+  voiceMuted: boolean;
 };
 
 /** ルートが見つからない（行けない・範囲の外）。Valhalla の 442 など */
 export class NoRouteError extends Error {}
 
 let trip: Trip | null = null;
+/** 走行を始めた・止めた・ファイルから戻した回数。計算し直しの最中に走行が変わったかを見分ける */
+let tripSerial = 0;
 let routeCounter = 0;
 let busy = false;
 /** 走行の途中で地図が新しくなった（Mac から写し直した）。次の位置で計算し直す */
@@ -136,6 +142,7 @@ function saveRoute(): void {
     ROUTE_FILE.write(
       JSON.stringify({
         destination: trip.destination,
+        destinationName: trip.destinationName,
         route: trip.route,
         totalSeconds: trip.totalSeconds,
         logFileName: trip.logFileName,
@@ -158,6 +165,7 @@ function saveState(): void {
         arrived: trip.arrived,
         arrivedAtMilliseconds: trip.arrivedAtMilliseconds,
         lastRerouteFailed: trip.lastRerouteFailed,
+        voiceMuted: trip.voiceMuted,
       }),
     );
   } catch (error) {
@@ -184,8 +192,10 @@ function loadTrip(): Trip | null {
         rest = savedState;
       }
     }
+    tripSerial++;
     trip = {
       destination: saved.destination,
+      destinationName: typeof saved.destinationName === 'string' ? saved.destinationName : null,
       route,
       totalSeconds: saved.totalSeconds,
       state,
@@ -195,6 +205,7 @@ function loadTrip(): Trip | null {
       arrivedAtMilliseconds: rest.arrivedAtMilliseconds ?? null,
       lastRerouteFailed: rest.lastRerouteFailed ?? false,
       logFileName: typeof saved.logFileName === 'string' ? saved.logFileName : null,
+      voiceMuted: rest.voiceMuted === true,
     };
     if (trip.logFileName !== null && !isTripLogOpen()) {
       openTripLog(trip.logFileName);
@@ -215,6 +226,8 @@ function loadTrip(): Trip | null {
 
 async function reroute(reading: LocationReading, headingDegrees: number | null): Promise<void> {
   if (!trip) return;
+  // 計算している間に「停止」された・別の走行になったら、答えは捨てる（Issue #18）
+  const serialBefore = tripSerial;
   const started = Date.now();
   writeTripLog('reroute-request', {
     origin: { longitude: reading.longitude, latitude: reading.latitude },
@@ -230,6 +243,10 @@ async function reroute(reading: LocationReading, headingDegrees: number | null):
       trip.destination,
       headingDegrees,
     );
+    if (!trip || tripSerial !== serialBefore) {
+      writeLog('reroute-discarded', { reason: trip === null ? 'stopped' : 'replaced' });
+      return;
+    }
     const state = initialState(planned.route);
     // 計算し直したときは「案内を始めます」を鳴らさず、「ルートを計算し直しました」を鳴らす
     trip = {
@@ -251,16 +268,34 @@ async function reroute(reading: LocationReading, headingDegrees: number | null):
       count: trip.rerouteCount,
       appState: AppState.currentState,
     });
-    await enqueueClips(['common-rerouted']);
+    await announce(['common-rerouted']);
   } catch (error) {
+    if (!trip || tripSerial !== serialBefore) return;
     trip = {
       ...trip,
       reroute: { lastAttemptMilliseconds: reading.timestampMilliseconds, lastAttemptFailed: true },
       lastRerouteFailed: true,
     };
     writeLog('reroute-error', { message: String(error), appState: AppState.currentState });
-    await enqueueClips(['common-no-route']);
+    await announce(['common-no-route']);
   }
+}
+
+/** 声を鳴らす。消しているときは鳴らさず、鳴らさなかったことを記録に残す */
+async function announce(clipIds: string[]): Promise<void> {
+  if (trip?.voiceMuted) {
+    writeLog('clip-muted', { clipIds });
+    return;
+  }
+  await enqueueClips(clipIds);
+}
+
+/** 案内の声を消す・出す（走行中の画面のボタン） */
+export function setVoiceMuted(muted: boolean): void {
+  if (!trip || trip.voiceMuted === muted) return;
+  trip = { ...trip, voiceMuted: muted };
+  saveState();
+  writeTripLog('voice-muted', { muted });
 }
 
 async function handleLocations(locations: Location.LocationObject[]): Promise<void> {
@@ -294,7 +329,8 @@ async function handleLocations(locations: Location.LocationObject[]): Promise<vo
         navigation: navigationRecord(before, output),
       });
       const audio = audioClipIds(trip.route, output.clipIds);
-      const justArrived = !trip.arrived && audio.includes(COMMON_CLIPS.arrive);
+      // 声が鳴ったかではなく、ナビの本体の判断で決める（目的地の近くまで来たら着いたことにする。Issue #17）
+      const justArrived = !trip.arrived && hasArrived(trip.route, output.state);
       trip = {
         ...trip,
         state: output.state,
@@ -309,7 +345,8 @@ async function handleLocations(locations: Location.LocationObject[]): Promise<vo
           nextManeuverId: output.debug.nextManeuverId,
           appState: AppState.currentState,
         });
-        await enqueueClips(audio);
+        await announce(audio);
+        if (!trip) break; // 鳴らす準備の間に「停止」された
       }
       if (
         trip.arrivedAtMilliseconds !== null &&
@@ -398,7 +435,11 @@ TaskManager.defineTask<{ locations: Location.LocationObject[] }>(
 );
 
 /** 案内を始める。ルートは planRoute で引いたもの */
-export async function startTrip(destination: Coordinate, planned: PlannedRoute): Promise<void> {
+export async function startTrip(
+  destination: Coordinate,
+  destinationName: string | null,
+  planned: PlannedRoute,
+): Promise<void> {
   const foreground = await Location.requestForegroundPermissionsAsync();
   if (foreground.status !== 'granted') throw new Error('位置の許可が無い');
   const background = await Location.requestBackgroundPermissionsAsync();
@@ -409,8 +450,10 @@ export async function startTrip(destination: Coordinate, planned: PlannedRoute):
     throw new Error('位置の許可を「常に」にする（画面ロック中も案内するため）');
   }
   await prepareAudio();
+  tripSerial++;
   trip = {
     destination,
+    destinationName,
     route: planned.route,
     totalSeconds: planned.totalSeconds,
     state: initialState(planned.route),
@@ -420,11 +463,13 @@ export async function startTrip(destination: Coordinate, planned: PlannedRoute):
     arrivedAtMilliseconds: null,
     lastRerouteFailed: false,
     logFileName: tripLogFileName(new Date()),
+    voiceMuted: false,
   };
   openTripLog(trip.logFileName!);
   writeTripLog('trip-log-start', {
     schemaVersion: TRIP_LOG_SCHEMA_VERSION,
     destination,
+    destinationName,
     platform: { os: Platform.OS, version: Platform.Version, constants: Platform.constants },
     installedData: readInstalledData().manifest,
     permissions: {
@@ -478,6 +523,7 @@ async function stopLocationUpdates(): Promise<void> {
 export async function stopTrip(): Promise<void> {
   await stopLocationUpdates();
   stopHeadingLog();
+  tripSerial++;
   trip = null;
   for (const file of [ROUTE_FILE, STATE_FILE]) {
     try {

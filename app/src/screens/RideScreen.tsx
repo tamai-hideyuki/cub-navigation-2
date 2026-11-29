@@ -1,5 +1,5 @@
 // 走行中の画面（設計書 5.1〜5.3）。ちらっと見て、次の曲がる所とルートのどこにいるかが分かるようにする。
-// 案内の主役は声で、画面は確かめるためのもの。走っている間に触るのは「全体」と「停止」だけ
+// 案内の主役は声で、画面は確かめるためのもの。走っている間に触るのは「全体」「声」「停止」だけ
 import {
   Camera,
   GeoJSONSource,
@@ -8,9 +8,11 @@ import {
   UserLocation,
   type CameraRef,
 } from '@maplibre/maplibre-react-native';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
 
+import { MAP_ATTRIBUTION } from '../credits';
 import { useOfflineMapStyle } from '../map/offline-map';
 import { ROUTE_COLORS } from '../map/style';
 import {
@@ -20,10 +22,15 @@ import {
   formatDuration,
   progressView,
 } from '../navigation/progress-view';
-import { currentTrip, stopTrip, type Trip } from '../trip/trip-runner';
+import { currentTrip, setVoiceMuted, stopTrip, type Trip } from '../trip/trip-runner';
 
 /** 画面を描き直す間隔。位置のタスクがファイルと手元の状態を更新し、画面はそれを読む */
 const REFRESH_MILLISECONDS = 1000;
+
+/** 指で地図を動かしてから、この時間たったら自分の位置の追いかけに戻す（Issue #13） */
+const FOLLOW_AGAIN_MILLISECONDS = 10_000;
+
+const KEEP_AWAKE_TAG = 'ride';
 
 const BANNER_COLORS = {
   on: '#185FA5',
@@ -37,7 +44,25 @@ export function RideScreen({ onStopped }: { onStopped: () => void }) {
   const cameraRef = useRef<CameraRef>(null);
   const [trip, setTrip] = useState<Trip | null>(() => currentTrip());
   const [overview, setOverview] = useState(false);
+  /** 自分の位置を追いかけているか（指で地図を動かすと MapLibre が追いかけを止める） */
+  const [following, setFollowing] = useState(true);
   const [now, setNow] = useState(() => Date.now());
+  const arrived = trip?.arrived ?? false;
+
+  // 走っている間は画面を消さない。着いたら iPhone の設定どおりに戻す（Issue #14）
+  useEffect(() => {
+    if (arrived) return;
+    activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => {});
+    return () => {
+      deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => {});
+    };
+  }, [arrived]);
+
+  useEffect(() => {
+    if (following || overview) return;
+    const timer = setTimeout(() => setFollowing(true), FOLLOW_AGAIN_MILLISECONDS);
+    return () => clearTimeout(timer);
+  }, [following, overview]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -103,13 +128,27 @@ export function RideScreen({ onStopped }: { onStopped: () => void }) {
         : BANNER_COLORS.on;
   const next = view.nextManeuver;
   const label = next ? DIRECTION_LABEL[next.direction] : null;
+  const mainButton = overview
+    ? {
+        text: '走行中の表示に戻る',
+        onPress: () => {
+          setOverview(false);
+          setFollowing(true);
+        },
+      }
+    : following
+      ? { text: 'ルートの全体', onPress: showOverview }
+      : { text: '現在地に戻る', onPress: () => setFollowing(true) };
 
   return (
     <View style={styles.screen}>
       <Map style={styles.map} mapStyle={mapStyle} logo={false} attribution={false} compass={false}>
         <Camera
           ref={cameraRef}
-          trackUserLocation={overview ? undefined : 'course'}
+          trackUserLocation={overview || !following ? undefined : 'course'}
+          onTrackUserLocationChange={(event) => {
+            if (event.nativeEvent.trackUserLocation === null && !overview) setFollowing(false);
+          }}
           initialViewState={{ center: trip.route.geometry[0], zoom: 16 }}
         />
         <GeoJSONSource
@@ -202,6 +241,11 @@ export function RideScreen({ onStopped }: { onStopped: () => void }) {
 
       {/* 下: ルートのどこにいるか（進み具合の帯）と、残り */}
       <View style={styles.bottom}>
+        {trip.destinationName && (
+          <Text style={styles.destinationName} numberOfLines={1}>
+            {trip.destinationName}
+          </Text>
+        )}
         <View style={styles.strip}>
           <View style={styles.stripTrack} />
           <View style={[styles.stripPassed, { width: `${view.fraction * 100}%` }]} />
@@ -218,17 +262,30 @@ export function RideScreen({ onStopped }: { onStopped: () => void }) {
         <View style={styles.buttons}>
           <Pressable
             accessibilityRole="button"
-            onPress={overview ? () => setOverview(false) : showOverview}
+            onPress={mainButton.onPress}
             style={styles.overviewButton}
           >
-            <Text style={styles.overviewText}>
-              {overview ? '走行中の表示に戻る' : 'ルートの全体'}
+            <Text style={styles.overviewText}>{mainButton.text}</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={trip.voiceMuted ? '案内の声を出す' : '案内の声を消す'}
+            onPress={() => {
+              setVoiceMuted(!trip.voiceMuted);
+              setTrip(currentTrip());
+            }}
+            style={[styles.voiceButton, trip.voiceMuted && styles.voiceButtonMuted]}
+          >
+            <Text style={[styles.voiceText, trip.voiceMuted && styles.voiceTextMuted]}>
+              {trip.voiceMuted ? '声 なし' : '声 あり'}
             </Text>
           </Pressable>
           <Pressable accessibilityRole="button" onPress={confirmStop} style={styles.stopButton}>
             <Text style={styles.stopText}>停止</Text>
           </Pressable>
         </View>
+        {/* 地図の出典（MapLibre の印は下の板に隠れるので、ここに出す） */}
+        <Text style={styles.attribution}>{MAP_ATTRIBUTION}</Text>
       </View>
     </View>
   );
@@ -307,6 +364,17 @@ const styles = StyleSheet.create({
     backgroundColor: '#E6F1FB',
   },
   overviewText: { fontSize: 16, fontWeight: '700', color: '#0C447C' },
+  voiceButton: {
+    borderRadius: 12,
+    paddingVertical: 14,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+    backgroundColor: '#E6F1FB',
+  },
+  voiceButtonMuted: { backgroundColor: '#5F5E5A' },
+  voiceText: { fontSize: 16, fontWeight: '700', color: '#0C447C' },
+  voiceTextMuted: { color: '#ffffff' },
+  destinationName: { fontSize: 15, fontWeight: '600', color: '#185FA5', marginBottom: -4 },
   stopButton: {
     borderRadius: 12,
     paddingVertical: 14,
@@ -315,4 +383,5 @@ const styles = StyleSheet.create({
     backgroundColor: '#FCEBEB',
   },
   stopText: { fontSize: 16, fontWeight: '700', color: '#A32D2D' },
+  attribution: { fontSize: 10, color: '#888780', textAlign: 'center', marginTop: -4 },
 });

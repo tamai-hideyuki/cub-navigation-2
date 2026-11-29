@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
+  arrivalClipId,
   findNearestOnRoute,
+  hasArrived,
   initialState,
   step,
   updateAnnouncements,
@@ -271,6 +273,47 @@ test('着いた後は、ルートから離れても外れの警告を出さな�
   assert.ok(played.includes('common-arrive'));
   assert.equal(played.filter((clipId) => clipId === 'common-offroute').length, 0);
   assert.equal(state.offRoute.status, 'on');
+});
+
+test('ルートを外れたまま目的地に近づいても、30m 以内に入れば着いたことにする（Issue #17）', () => {
+  // 角を曲がって北へ 600m 進んだ所で東へ外れ、ルートから 60m 離れた道を通って目的地に入る
+  const { played, state } = drive([
+    ...pathAlongTestRoute(10).filter(([east, north]) => east !== 997 || north <= 600),
+    [1060, 700],
+    [1060, 800],
+    [1060, 900],
+    [1040, 980],
+    [1020, 995],
+  ]);
+  assert.ok(played.includes('common-offroute'));
+  assert.equal(state.offRoute.status, 'off'); // ルートにはまだ戻っていない
+  assert.equal(played.at(-1), 'common-arrive');
+  assert.ok(hasArrived(route, state));
+});
+
+test('到着の案内の ID が声の ID と違うルート（Valhalla）でも、着いた後は外れの警告を出さない', () => {
+  const valhallaLike = {
+    ...route,
+    maneuvers: route.maneuvers.map((maneuver) =>
+      maneuver.direction === 'arrive'
+        ? { ...maneuver, clips: { near: 'turn-001-near' } }
+        : maneuver,
+    ),
+    clipAudio: { 'turn-001-near': 'common-arrive' },
+  };
+  assert.equal(arrivalClipId(valhallaLike), 'turn-001-near');
+  let state = initialState(valhallaLike);
+  const played: string[] = [];
+  [...pathAlongTestRoute(10), [1200, 1000], [1300, 1000], [1400, 1000], [1500, 1000]].forEach(
+    ([east, north], second) => {
+      const output = step(valhallaLike, state, readingAt(east, north, second));
+      state = output.state;
+      played.push(...output.clipIds);
+    },
+  );
+  assert.ok(played.includes('turn-001-near'));
+  assert.ok(hasArrived(valhallaLike, state));
+  assert.equal(played.filter((clipId) => clipId === 'common-offroute').length, 0);
 });
 
 test('updateProgress: 長い途切れの後は、2km より先でもルートに合わせる', () => {

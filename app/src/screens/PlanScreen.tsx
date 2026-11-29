@@ -43,13 +43,17 @@ type Plan =
 export function PlanScreen({
   onStarted,
   onOpenDevelopment,
+  onOpenAbout,
 }: {
   onStarted: () => void;
   onOpenDevelopment: () => void;
+  onOpenAbout: () => void;
 }) {
   const mapStyle = useOfflineMapStyle();
   const cameraRef = useRef<CameraRef>(null);
   const [plan, setPlan] = useState<Plan>({ kind: 'none' });
+  /** 自分の位置を追いかけているか。指で地図を動かす・目的地を決めると止まる（Issue #13） */
+  const [following, setFollowing] = useState(true);
   const [starting, setStarting] = useState(false);
   // 入っている地図の日付と、足りない・写しかけのファイル（設計書 9.3）
   const [installed] = useState(readInstalledData);
@@ -57,6 +61,7 @@ export function PlanScreen({
 
   const chooseDestination = useCallback(
     async (destination: Coordinate, destinationName: string | null = null) => {
+      setFollowing(false);
       setPlan({ kind: 'planning', destination, destinationName });
       try {
         const position = await Location.getCurrentPositionAsync({
@@ -125,7 +130,7 @@ export function PlanScreen({
     if (plan.kind !== 'ready') return;
     setStarting(true);
     try {
-      await startTrip(plan.destination, plan.planned);
+      await startTrip(plan.destination, plan.destinationName, plan.planned);
       onStarted();
     } catch (error) {
       setPlan({
@@ -176,7 +181,10 @@ export function PlanScreen({
         <Camera
           ref={cameraRef}
           initialViewState={{ center: [135.4959, 34.7025], zoom: 12 }}
-          trackUserLocation={plan.kind === 'none' ? 'default' : undefined}
+          trackUserLocation={following ? 'default' : undefined}
+          onTrackUserLocationChange={(event) => {
+            if (event.nativeEvent.trackUserLocation === null) setFollowing(false);
+          }}
         />
         <UserLocation />
         {plan.kind === 'ready' && (
@@ -228,10 +236,23 @@ export function PlanScreen({
         )}
       </Map>
 
+      {!following && (
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => setFollowing(true)}
+          style={styles.locateButton}
+        >
+          <Text style={styles.locateText}>現在地</Text>
+        </Pressable>
+      )}
+
       <SearchBar onSelect={selectPlace} onOpenDevelopment={onOpenDevelopment} />
 
       {plan.kind === 'none' && (
-        <View style={styles.dataStatus} pointerEvents="none">
+        <View style={styles.dataStatus} pointerEvents="box-none">
+          <Pressable accessibilityRole="button" onPress={onOpenAbout}>
+            <Text style={styles.dataDate}>出典とライセンス</Text>
+          </Pressable>
           {installed.manifest && (
             <Text style={styles.dataDate}>
               {mapDateLabel(installed.manifest.osmDate, new Date(openedAtMilliseconds))}
@@ -289,7 +310,10 @@ export function PlanScreen({
             )}
             <Pressable
               accessibilityRole="button"
-              onPress={() => setPlan({ kind: 'none' })}
+              onPress={() => {
+                setPlan({ kind: 'none' });
+                setFollowing(true);
+              }}
               style={styles.secondaryButton}
             >
               <Text style={styles.secondaryButtonText}>やめる</Text>
@@ -339,6 +363,18 @@ const styles = StyleSheet.create({
   },
   secondaryButtonText: { color: '#2C2C2A', fontSize: 15, fontWeight: '600' },
   dimmed: { opacity: 0.6 },
+  locateButton: {
+    position: 'absolute',
+    top: 124,
+    right: 16,
+    backgroundColor: '#ffffff',
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    borderWidth: 1,
+    borderColor: '#D3D1C7',
+  },
+  locateText: { fontSize: 15, fontWeight: '700', color: '#185FA5' },
   dataStatus: {
     position: 'absolute',
     left: 16,

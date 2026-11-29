@@ -16,13 +16,14 @@ import { PAIRS, PLACES } from './src/poc5/places';
 import { VoiceScreen } from './src/poc6/VoiceScreen';
 import { MapScreen } from './src/poc7/MapScreen';
 import { buildRouteRequest, summarizeRouteResponse } from './src/routing/request';
+import { AboutScreen } from './src/screens/AboutScreen';
 import { PlanScreen } from './src/screens/PlanScreen';
 import { RideScreen } from './src/screens/RideScreen';
 import { isTripRunning, resumeTripIfNeeded } from './src/trip/trip-runner';
 
 type Line = { text: string; failed?: boolean };
 
-type Mode = 'loading' | 'plan' | 'ride' | 'development';
+type Mode = 'loading' | 'plan' | 'ride' | 'development' | 'about';
 
 export default function App() {
   const [mode, setMode] = useState<Mode>('loading');
@@ -45,10 +46,12 @@ export default function App() {
         <PlanScreen
           onStarted={() => setMode('ride')}
           onOpenDevelopment={() => setMode('development')}
+          onOpenAbout={() => setMode('about')}
         />
       )}
       {mode === 'ride' && <RideScreen onStopped={() => setMode('plan')} />}
       {mode === 'development' && <DevelopmentScreen onClose={() => setMode('plan')} />}
+      {mode === 'about' && <AboutScreen onClose={() => setMode('plan')} />}
     </View>
   );
 }

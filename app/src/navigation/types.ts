@@ -90,6 +90,8 @@ export type NavigationConfiguration = {
   farAnnouncementMeters: number;
   nearAnnouncementMeters: number;
   nearAnnouncementMinimumMeters: number;
+  /** ルートの終わりからまっすぐこの距離に入ったら、到着の案内が鳴っていなくても着いたことにする */
+  arrivalMeters: number;
 };
 
 // 閾値の根拠は設計書 4章
@@ -105,6 +107,7 @@ export const DEFAULT_CONFIGURATION: NavigationConfiguration = {
   farAnnouncementMeters: 300,
   nearAnnouncementMeters: 50,
   nearAnnouncementMinimumMeters: 10,
+  arrivalMeters: 30,
 };
 
 export const COMMON_CLIPS = {

@@ -1,7 +1,7 @@
 // 位置1件ごとに呼ぶナビの本体（設計書 4章）。状態を受け取って新しい状態と鳴らすクリップを返す。
 // 中で時計を読まない（時刻は reading.timestampMilliseconds を使う）ので、GPX の再生で同じ結果になる
 
-import { nearestPointOnSegment, type LongitudeLatitude } from './geometry.ts';
+import { distanceMeters, nearestPointOnSegment, type LongitudeLatitude } from './geometry.ts';
 import {
   COMMON_CLIPS,
   DEFAULT_CONFIGURATION,
@@ -23,6 +23,20 @@ export function initialState(route: Route): NavigationState {
     playedClipIds: [],
     lastReadingMilliseconds: null,
   };
+}
+
+/**
+ * 到着の案内の ID。Valhalla のルートでは到着の曲がる所の near（turn-0010-near など）で、
+ * 声のファイル（common-arrive）とは ID が違う
+ */
+export function arrivalClipId(route: Route): ClipId {
+  const arrival = route.maneuvers.filter((maneuver) => maneuver.direction === 'arrive').at(-1);
+  return arrival?.clips.near ?? COMMON_CLIPS.arrive;
+}
+
+/** 着いたか（到着の案内を出したか） */
+export function hasArrived(route: Route, state: NavigationState): boolean {
+  return state.playedClipIds.includes(arrivalClipId(route));
 }
 
 type NearestOnRoute = { segmentIndex: number; distanceAlongMeters: number; distanceMeters: number };
@@ -224,8 +238,9 @@ export function step(
   }
 
   // まだルートに乗っていない間（出発前・再起動の直後）と、着いた後は外れの警告をしない
-  const hasArrived = playedClipIds.has(COMMON_CLIPS.arrive);
-  if (progressResult.progress.acquired && !hasArrived && distanceToRouteMeters !== null) {
+  const arrivalClip = arrivalClipId(route);
+  const arrivedBefore = playedClipIds.has(arrivalClip);
+  if (progressResult.progress.acquired && !arrivedBefore && distanceToRouteMeters !== null) {
     const offRouteResult = updateOffRoute(
       offRoute,
       distanceToRouteMeters,
@@ -253,6 +268,18 @@ export function step(
       nextManeuverId: announcement.nextManeuverId,
       remainingMeters: announcement.remainingMeters,
     };
+  }
+
+  // 4.4 到着。ルートの終わりの近くまで来たら、外れている・終わりの手前で止まった等で到着の案内が
+  // 鳴っていなくても着いたことにする（違う道から入った・位置が途切れた。Issue #17）
+  const routeEnd = route.geometry.at(-1);
+  if (
+    !arrivedBefore &&
+    !clipIds.includes(arrivalClip) &&
+    routeEnd !== undefined &&
+    distanceMeters(point, routeEnd) <= configuration.arrivalMeters
+  ) {
+    clipIds.push(arrivalClip);
   }
 
   // 繰り返す警告（offroute・onroute）は記録しない。曲がる案内・開始は一度だけ

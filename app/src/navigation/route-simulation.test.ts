@@ -9,7 +9,7 @@ import {
   metersPerDegreeLongitude,
   pointAlongRoute,
 } from './geometry.ts';
-import { initialState, step } from './navigator.ts';
+import { hasArrived, initialState, step } from './navigator.ts';
 import { COMMON_CLIPS, type LocationReading, type NavigationState } from './types.ts';
 
 // パソコンの Valhalla（tiles/）で引いた本物の答え（草津駅 → 甲西駅 10.9km、曲がる所 9 か所）を、
@@ -79,6 +79,7 @@ test('ルート全体を 40km/h・ずれ 10m で走ると、曲がる案内（ne
   assert.equal(played.filter((clipId) => clipId === COMMON_CLIPS.offRoute).length, 0);
   assert.equal(played[0], COMMON_CLIPS.start);
   assert.ok(state.progress.distanceAlongMeters > route.totalMeters - 50);
+  assert.ok(hasArrived(route, state));
 });
 
 test('far は、作った曲がる地点のうち 9割以上で鳴る', () => {

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { ClipQueue, DEFAULT_CLIP_QUEUE_OPTIONS, type ClipQueueTimer } from './clip-queue.ts';
+import { playbackStatusKey, playbackStatusRecord } from './clip-status.ts';
 import { crossedLogInterval, roundedOrNull, toLocationReading } from './location-reading.ts';
 import { formatLogLine, newestLines } from './log-format.ts';
 import { initialState, step } from './navigation/navigator.ts';
@@ -207,4 +208,22 @@ test('リグレッション: 画面の文', (context) => {
     出発前: screenLines(TEST_ROUTE, before, null),
     走行中: screenLines(TEST_ROUTE, after.state, after.debug),
   });
+});
+
+test('声の再生の様子: 記録には時間を 0.01 秒まで書き、様子の比べには再生の位置を入れない', () => {
+  const playing = {
+    playing: true,
+    isLoaded: true,
+    isBuffering: false,
+    currentTime: 1.23456,
+    duration: 2.4,
+    playbackState: 'readyToPlay',
+    timeControlStatus: 'playing',
+    reasonForWaitingToPlay: '',
+    didJustFinish: false,
+  };
+  assert.equal(playbackStatusRecord(playing).currentTime, 1.23);
+  assert.equal(playbackStatusRecord(playing).mediaServicesDidReset, false);
+  assert.equal(playbackStatusKey(playing), playbackStatusKey({ ...playing, currentTime: 2.0 }));
+  assert.notEqual(playbackStatusKey(playing), playbackStatusKey({ ...playing, playing: false }));
 });

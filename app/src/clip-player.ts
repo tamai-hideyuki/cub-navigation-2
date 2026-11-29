@@ -4,11 +4,14 @@ import { createAudioPlayer, setAudioModeAsync, type AudioPlayer } from 'expo-aud
 
 import { CLIP_ASSETS } from './clip-assets';
 import { ClipQueue, DEFAULT_CLIP_QUEUE_OPTIONS } from './clip-queue';
-import { writeLog } from './log';
+import { playbackStatusKey, playbackStatusRecord } from './clip-status';
+import { writeLog, writeTripLog } from './log';
 
 let player: AudioPlayer | null = null;
 let audioModeReady = false;
 let currentClipId: string | null = null;
+/** 最後に記録した再生の様子（変わったときだけ書く） */
+let lastStatusKey: string | null = null;
 
 export async function prepareAudio(): Promise<void> {
   if (audioModeReady) return;
@@ -27,9 +30,16 @@ function startPlayback(clipId: string): 'started' | 'skipped' {
     return 'skipped';
   }
   try {
+    const replaced = player !== null;
     if (player === null) {
       player = createAudioPlayer(asset);
       player.addListener('playbackStatusUpdate', (status) => {
+        // 再生の様子が変わったら残す（鳴り始めた・止まった・読み込めた など。Issue #8）
+        const key = playbackStatusKey(status);
+        if (key !== lastStatusKey) {
+          lastStatusKey = key;
+          writeTripLog('clip-status', { clipId: currentClipId, ...playbackStatusRecord(status) });
+        }
         if (status.didJustFinish) {
           // つなぎ目の間（鳴り終わり → 次の鳴り始め）を記録から測れるように、鳴り終わりも残す（PoC 6）
           writeLog('clip-finish', { clipId: currentClipId });
@@ -41,7 +51,8 @@ function startPlayback(clipId: string): 'started' | 'skipped' {
     }
     player.play();
     currentClipId = clipId;
-    writeLog('clip-play', { clipId: clipId });
+    lastStatusKey = null; // 声が変わったら、次の様子は必ず残す
+    writeLog('clip-play', { clipId: clipId, replaced: replaced });
     return 'started';
   } catch (error) {
     writeLog('clip-error', { clipId: clipId, message: String(error) });
@@ -59,7 +70,10 @@ const queue = new ClipQueue(
   {
     ...DEFAULT_CLIP_QUEUE_OPTIONS,
     onDropped: (clipId, reason) => {
-      writeLog('clip-dropped', { clipId: clipId, reason: reason });
+      // 打ち切ったときは、その時の再生の様子も残す（鳴っていたのか、止まっていたのか。Issue #8）
+      const status =
+        reason === 'timeout' && player ? playbackStatusRecord(player.currentStatus) : {};
+      writeLog('clip-dropped', { clipId: clipId, reason: reason, ...status });
       if (reason === 'timeout') player?.pause(); // 詰まった再生を止めてから次へ
     },
   },
