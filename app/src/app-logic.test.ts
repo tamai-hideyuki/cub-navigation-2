@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { ClipQueue, DEFAULT_CLIP_QUEUE_OPTIONS, type ClipQueueTimer } from './clip-queue.ts';
-import { playbackStatusKey, playbackStatusRecord } from './clip-status.ts';
+import { playbackNeedsRetry, playbackStatusKey, playbackStatusRecord } from './clip-status.ts';
 import { crossedLogInterval, roundedOrNull, toLocationReading } from './location-reading.ts';
 import { formatLogLine, newestLines } from './log-format.ts';
 import { initialState, step } from './navigation/navigator.ts';
@@ -226,4 +226,34 @@ test('声の再生の様子: 記録には時間を 0.01 秒まで書き、様子
   assert.equal(playbackStatusRecord(playing).mediaServicesDidReset, false);
   assert.equal(playbackStatusKey(playing), playbackStatusKey({ ...playing, currentTime: 2.0 }));
   assert.notEqual(playbackStatusKey(playing), playbackStatusKey({ ...playing, playing: false }));
+});
+
+test('声の鳴らし直し: 読み込めたのに 0 秒で止まったままなら、1 回だけ鳴らし直す（Issue #8）', () => {
+  // 2026-11-29 の走行で、鳴らなかった「案内を始めます」の様子
+  const stuck = {
+    playing: false,
+    isLoaded: true,
+    isBuffering: false,
+    currentTime: 0,
+    duration: 1.58,
+    playbackState: 'readyToPlay',
+    timeControlStatus: 'paused',
+    reasonForWaitingToPlay: 'unknown',
+    didJustFinish: false,
+  };
+  assert.equal(playbackNeedsRetry(stuck, true, false), true);
+  assert.equal(playbackNeedsRetry(stuck, true, true), false, '鳴らし直すのは 1 回だけ');
+  assert.equal(playbackNeedsRetry(stuck, false, false), false, '打ち切って止めた後は鳴らさない');
+  // ふつうに鳴るときの途中の様子（読み込めて、鳴り始めを待っている）では鳴らし直さない
+  const waiting = {
+    ...stuck,
+    isBuffering: true,
+    timeControlStatus: 'waitingToPlayAtSpecifiedRate',
+    reasonForWaitingToPlay: 'evaluatingBufferingRate',
+  };
+  assert.equal(playbackNeedsRetry(waiting, true, false), false);
+  // 読み込む前に止まったとき（まだ鳴らせない）と、鳴り終わったときも鳴らし直さない
+  assert.equal(playbackNeedsRetry({ ...stuck, isLoaded: false, duration: 0 }, true, false), false);
+  const finished = { ...stuck, currentTime: 1.58, didJustFinish: true };
+  assert.equal(playbackNeedsRetry(finished, true, false), false);
 });

@@ -7,6 +7,7 @@ import {
   findNearestOnRoute,
   hasArrived,
   initialState,
+  stateAfterReroute,
   step,
   updateAnnouncements,
   updateOffRoute,
@@ -314,6 +315,24 @@ test('到着の案内の ID が声の ID と違うルート（Valhalla）でも�
   assert.ok(played.includes('turn-001-near'));
   assert.ok(hasArrived(valhallaLike, state));
   assert.equal(played.filter((clipId) => clipId === 'common-offroute').length, 0);
+});
+
+test('計算し直した直後は、新しいルートから離れていれば外れを警告する（乗るのを待たない）', () => {
+  // バイクの通れない道（地図で歩く道）を走っていると、新しいルートは 60m 離れた道から始まる
+  const alongside: [number, number][] = [
+    [0, 60],
+    [10, 62],
+    [20, 64],
+  ];
+  assert.deepEqual(drive(alongside, initialState(route)).played, [], '出発のときは乗るまで待つ');
+  const rerouted = drive(alongside, stateAfterReroute(route));
+  assert.deepEqual(rerouted.played, ['common-offroute']);
+  assert.equal(rerouted.state.offRoute.status, 'off');
+});
+
+test('計算し直した直後にルートの上にいれば、「案内を始めます」は鳴らさず、そのまま案内する', () => {
+  const { played } = drive(pathAlongTestRoute(10), stateAfterReroute(route));
+  assert.deepEqual(played, ['turn-000-far', 'turn-000-near', 'common-arrive']);
 });
 
 test('updateProgress: 長い途切れの後は、2km より先でもルートに合わせる', () => {

@@ -26,6 +26,21 @@ export function initialState(route: Route): NavigationState {
 }
 
 /**
+ * 計算し直した後の状態。走っている途中なので、最初からルートに乗っていることにする。
+ * 新しいルートは今いる所から引くが、バイクの通れない道（地図で歩く道になっている道など）にいると、
+ * 近くの別の道から始まる。乗るのを待つと、そのルートに近づくまで外れの判定も曲がる所の案内もしなくなるため
+ * （2026-11-29 の走行で 46 秒黙った）。「案内を始めます」は鳴らさない
+ */
+export function stateAfterReroute(route: Route): NavigationState {
+  const state = initialState(route);
+  return {
+    ...state,
+    progress: { ...state.progress, acquired: true },
+    playedClipIds: [COMMON_CLIPS.start],
+  };
+}
+
+/**
  * 到着の案内の ID。Valhalla のルートでは到着の曲がる所の near（turn-0010-near など）で、
  * 声のファイル（common-arrive）とは ID が違う
  */

@@ -1,9 +1,19 @@
 // 計算し直した結果を、走行に当てはめる（設計書 3 章のリルート）。端末に依存しない（Node でテストできる）。
 // 計算は await の間に時間がかかるので、その間に「停止」が押された・別の走行が始まったなら当てはめない。
 // 止めたはずの走行が、目的地の無い形で戻ってしまうため（Issue #18。PR #19 の考え方を取り入れた）
-import { initialState } from '../navigation/navigator.ts';
-import { COMMON_CLIPS, type Route } from '../navigation/types.ts';
+import { stateAfterReroute } from '../navigation/navigator.ts';
+import type { Route } from '../navigation/types.ts';
 import type { Trip } from './trip-runner.ts';
+
+/** 「ルートを計算し直しました」の声 */
+export const REROUTED_CLIP_ID = 'common-rerouted';
+
+/**
+ * 計算し直したルートの最初の曲がる所がこれより近ければ、「ルートを計算し直しました」（2.4 秒）を鳴らさない。
+ * 先に鳴らすと、すぐ先の曲がる案内（50m の手前で鳴らす）がその後ろに並び、曲がる所を過ぎてから鳴るため
+ * （2026-11-29 の走行で、15m 先の左折の案内が 5 秒遅れた）。曲がる案内そのものが、新しいルートになった知らせになる
+ */
+export const SKIP_REROUTED_CLIP_WITHIN_METERS = 100;
 
 /**
  * 計算し直した結果を、今の走行に当てはめてよいか。
@@ -29,17 +39,24 @@ export function tripAfterReroute(
   planned: { route: Route; totalSeconds: number },
   readingTimestampMilliseconds: number,
 ): Trip {
-  const state = initialState(planned.route);
-  // 計算し直したときは「案内を始めます」を鳴らさず、「ルートを計算し直しました」を鳴らす
   return {
     ...trip,
     route: planned.route,
     totalSeconds: planned.totalSeconds,
-    state: { ...state, playedClipIds: [COMMON_CLIPS.start] },
+    state: stateAfterReroute(planned.route),
     reroute: { lastAttemptMilliseconds: readingTimestampMilliseconds, lastAttemptFailed: false },
     rerouteCount: trip.rerouteCount + 1,
     lastRerouteFailed: false,
   };
+}
+
+/** 計算し直せたときに鳴らす声。最初の曲がる所がすぐ先なら鳴らさない */
+export function rerouteClipIds(route: Route): string[] {
+  const first = route.maneuvers[0];
+  if (first !== undefined && first.distanceAlongMeters <= SKIP_REROUTED_CLIP_WITHIN_METERS) {
+    return [];
+  }
+  return [REROUTED_CLIP_ID];
 }
 
 /** 計算し直せなかったときの、新しい走行（ルートはそのまま） */

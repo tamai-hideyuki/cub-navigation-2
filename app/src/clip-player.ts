@@ -4,7 +4,7 @@ import { createAudioPlayer, setAudioModeAsync, type AudioPlayer } from 'expo-aud
 
 import { CLIP_ASSETS } from './clip-assets';
 import { ClipQueue, DEFAULT_CLIP_QUEUE_OPTIONS } from './clip-queue';
-import { playbackStatusKey, playbackStatusRecord } from './clip-status';
+import { playbackNeedsRetry, playbackStatusKey, playbackStatusRecord } from './clip-status';
 import { writeLog, writeTripLog } from './log';
 
 let player: AudioPlayer | null = null;
@@ -12,9 +12,14 @@ let audioModeReady = false;
 let currentClipId: string | null = null;
 /** 最後に記録した再生の様子（変わったときだけ書く） */
 let lastStatusKey: string | null = null;
+/** 今の声を鳴らすように言ってあるか（鳴り終わった・打ち切ったら false） */
+let playRequested = false;
+/** 今の声を、もう鳴らし直したか */
+let playRetried = false;
 
-export async function prepareAudio(): Promise<void> {
-  if (audioModeReady) return;
+/** 音の設定をする。refresh なら、済んでいてもし直す（走り始めるとき。Issue #8） */
+export async function prepareAudio(options: { refresh?: boolean } = {}): Promise<void> {
+  if (audioModeReady && !options.refresh) return;
   await setAudioModeAsync({
     playsInSilentMode: true,
     shouldPlayInBackground: true,
@@ -40,7 +45,14 @@ function startPlayback(clipId: string): 'started' | 'skipped' {
           lastStatusKey = key;
           writeTripLog('clip-status', { clipId: currentClipId, ...playbackStatusRecord(status) });
         }
+        if (playbackNeedsRetry(status, playRequested, playRetried)) {
+          // 読み込めたのに止まったまま。もう一度だけ鳴らす（Issue #8）
+          playRetried = true;
+          writeLog('clip-retry', { clipId: currentClipId, ...playbackStatusRecord(status) });
+          player?.play();
+        }
         if (status.didJustFinish) {
+          playRequested = false;
           // つなぎ目の間（鳴り終わり → 次の鳴り始め）を記録から測れるように、鳴り終わりも残す（PoC 6）
           writeLog('clip-finish', { clipId: currentClipId });
           queue.finished();
@@ -49,9 +61,11 @@ function startPlayback(clipId: string): 'started' | 'skipped' {
     } else {
       player.replace(asset);
     }
-    player.play();
     currentClipId = clipId;
     lastStatusKey = null; // 声が変わったら、次の様子は必ず残す
+    playRequested = true;
+    playRetried = false;
+    player.play();
     writeLog('clip-play', { clipId: clipId, replaced: replaced });
     return 'started';
   } catch (error) {
@@ -74,7 +88,10 @@ const queue = new ClipQueue(
       const status =
         reason === 'timeout' && player ? playbackStatusRecord(player.currentStatus) : {};
       writeLog('clip-dropped', { clipId: clipId, reason: reason, ...status });
-      if (reason === 'timeout') player?.pause(); // 詰まった再生を止めてから次へ
+      if (reason === 'timeout') {
+        playRequested = false; // 止めた後の「止まっている」を、鳴らし直しの合図にしない
+        player?.pause(); // 詰まった再生を止めてから次へ
+      }
     },
   },
 );

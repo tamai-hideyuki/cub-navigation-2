@@ -6,6 +6,8 @@ import { EMPTY_REROUTE_HISTORY } from '../navigation/reroute-policy.ts';
 import { straightTestRoute, TEST_ROUTE } from '../navigation/test-route.ts';
 import { COMMON_CLIPS } from '../navigation/types.ts';
 import {
+  REROUTED_CLIP_ID,
+  rerouteClipIds,
   rerouteDiscardReason,
   rerouteResultApplies,
   tripAfterReroute,
@@ -46,6 +48,21 @@ test('計算し直せたら、新しいルートに替え、回数を数え、�
   assert.deepEqual(rerouted.reroute, { lastAttemptMilliseconds: 1_000, lastAttemptFailed: false });
   assert.equal(rerouted.state.routeComputedAt, NEW_ROUTE.source.computedAt);
   assert.deepEqual(rerouted.state.playedClipIds, [COMMON_CLIPS.start]);
+  assert.equal(rerouted.state.progress.acquired, true, '走っている途中なので、乗るのを待たない');
+});
+
+test('計算し直したルートの最初の曲がる所が遠ければ「ルートを計算し直しました」を鳴らす', () => {
+  assert.deepEqual(rerouteClipIds(NEW_ROUTE), [REROUTED_CLIP_ID]);
+});
+
+test('最初の曲がる所がすぐ先（100m 以内）なら「ルートを計算し直しました」を鳴らさない（曲がる案内を遅らせない）', () => {
+  const [first, ...rest] = NEW_ROUTE.maneuvers;
+  const nearTurn = { ...NEW_ROUTE, maneuvers: [{ ...first, distanceAlongMeters: 15 }, ...rest] };
+  assert.deepEqual(rerouteClipIds(nearTurn), []);
+  const atLimit = { ...NEW_ROUTE, maneuvers: [{ ...first, distanceAlongMeters: 100 }, ...rest] };
+  assert.deepEqual(rerouteClipIds(atLimit), []);
+  const justBeyond = { ...NEW_ROUTE, maneuvers: [{ ...first, distanceAlongMeters: 101 }, ...rest] };
+  assert.deepEqual(rerouteClipIds(justBeyond), [REROUTED_CLIP_ID]);
 });
 
 test('計算し直せなかったら、失敗を覚える（ルートと回数はそのまま）', () => {

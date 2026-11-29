@@ -43,6 +43,7 @@ import {
 import {
   rerouteDiscardReason,
   rerouteResultApplies,
+  rerouteClipIds,
   tripAfterReroute,
   tripAfterRerouteFailure,
 } from './trip-reroute';
@@ -273,16 +274,19 @@ async function reroute(reading: LocationReading, headingDegrees: number | null):
     longitude: reading.longitude,
     latitude: reading.latitude,
   });
+  const clipIds = rerouteClipIds(planned.route);
   writeLog('reroute', {
     milliseconds: Date.now() - started,
     count: trip.rerouteCount,
     appState: AppState.currentState,
+    reroutedClipSkipped: clipIds.length === 0,
   });
-  await announce(['common-rerouted']);
+  await announce(clipIds);
 }
 
 /** 声を鳴らす。消しているときは鳴らさず、鳴らさなかったことを記録に残す */
 async function announce(clipIds: string[]): Promise<void> {
+  if (clipIds.length === 0) return;
   if (trip?.voiceMuted) {
     writeLog('clip-muted', { clipIds });
     return;
@@ -449,7 +453,8 @@ export async function startTrip(
   ) {
     throw new Error('位置の許可を「常に」にする（画面ロック中も案内するため）');
   }
-  await prepareAudio();
+  // 前の走行から長く音を出していないと、最初の声が鳴らないことがあったので、音の設定をし直す（Issue #8）
+  await prepareAudio({ refresh: true });
   tripSerial++;
   trip = {
     destination,
@@ -508,7 +513,7 @@ export async function resumeTripIfNeeded(): Promise<void> {
   const current = loadTrip();
   if (!current || current.arrived) return;
   if (await Location.hasStartedLocationUpdatesAsync(TRIP_TASK_NAME)) return;
-  await prepareAudio();
+  await prepareAudio({ refresh: true });
   await startLocationUpdates();
   await startHeadingLog();
   writeLog('trip-resume');
