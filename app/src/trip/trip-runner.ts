@@ -13,6 +13,11 @@ import {
   openTiles,
   route as routeOnDevice,
 } from '../../modules/cub-routing';
+import {
+  addBackgroundLocationSessionListener,
+  startBackgroundLocationSession,
+  stopBackgroundLocationSession,
+} from '../../modules/cub-routing/background-location-session';
 import { enqueueClips, prepareAudio } from '../clip-player';
 import { installedOsmDate, readInstalledData } from '../data/manifest';
 import { toLocationReading } from '../location-reading';
@@ -427,6 +432,32 @@ function stopHeadingLog(): void {
   headingSubscription = null;
 }
 
+// 画面を消している間も位置を受け取り続けるための宣言（iOS 17 から。設計書 3.4）。
+// 2026-11-30 の帰りの走行で、画面を消すと約 50 秒で位置が止まり、5 分ごとにしか届かなかったため
+async function startBackgroundSession(reason: 'start' | 'resume' | 'launch'): Promise<void> {
+  try {
+    const result = await startBackgroundLocationSession();
+    if (result !== 'already') {
+      writeLog('background-session', { reason, result, appState: AppState.currentState });
+    }
+  } catch (error) {
+    writeLog('background-session-error', { message: String(error) });
+  }
+}
+
+async function stopBackgroundSession(): Promise<void> {
+  try {
+    if (await stopBackgroundLocationSession()) writeLog('background-session-stop');
+  } catch (error) {
+    writeLog('background-session-error', { message: String(error) });
+  }
+}
+
+// iOS が宣言を止める・止めないと判断したら残す（iOS 18 から）。位置が止まった理由を後で調べるため
+addBackgroundLocationSessionListener((diagnostic) =>
+  writeLog('background-session-diagnostic', { ...diagnostic, appState: AppState.currentState }),
+);
+
 TaskManager.defineTask<{ locations: Location.LocationObject[] }>(
   TRIP_TASK_NAME,
   async ({ data, error }) => {
@@ -490,12 +521,14 @@ export async function startTrip(
   logRoute('start', planned, { longitude: origin.lon, latitude: origin.lat });
   saveRoute();
   saveState();
-  await startLocationUpdates();
+  await startLocationUpdates('start');
   await startHeadingLog();
   writeLog('trip-start', { kilometers: Math.round(planned.route.totalMeters / 100) / 10 });
 }
 
-async function startLocationUpdates(): Promise<void> {
+async function startLocationUpdates(reason: 'start' | 'resume'): Promise<void> {
+  // 宣言は、位置の受け取りより先に始める
+  await startBackgroundSession(reason);
   await Location.startLocationUpdatesAsync(TRIP_TASK_NAME, {
     accuracy: Location.Accuracy.BestForNavigation,
     activityType: Location.ActivityType.AutomotiveNavigation,
@@ -514,7 +547,7 @@ export async function resumeTripIfNeeded(): Promise<void> {
   if (!current || current.arrived) return;
   if (await Location.hasStartedLocationUpdatesAsync(TRIP_TASK_NAME)) return;
   await prepareAudio({ refresh: true });
-  await startLocationUpdates();
+  await startLocationUpdates('resume');
   await startHeadingLog();
   writeLog('trip-resume');
 }
@@ -523,6 +556,7 @@ async function stopLocationUpdates(): Promise<void> {
   if (await Location.hasStartedLocationUpdatesAsync(TRIP_TASK_NAME)) {
     await Location.stopLocationUpdatesAsync(TRIP_TASK_NAME);
   }
+  await stopBackgroundSession();
 }
 
 export async function stopTrip(): Promise<void> {
@@ -550,3 +584,7 @@ export function currentTrip(): Trip | null {
 export async function isTripRunning(): Promise<boolean> {
   return loadTrip() !== null;
 }
+
+// iOS がアプリを裏で起こし直したとき、走行の途中なら宣言をすぐに作り直す（すぐでないと宣言が終わる）。
+// 着いた後は、位置の受け取りを止めているので作り直さない
+if (loadTrip()?.arrived === false) startBackgroundSession('launch');

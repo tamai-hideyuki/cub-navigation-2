@@ -1,6 +1,6 @@
 {
   "platforms": ["apple"],
   "apple": {
-    "modules": ["CubRoutingModule"]
+    "modules": ["CubRoutingModule", "BackgroundLocationSessionModule"]
   }
 }

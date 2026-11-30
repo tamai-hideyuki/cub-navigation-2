@@ -10,7 +10,7 @@ import {
 } from '@maplibre/maplibre-react-native';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Alert, AppState, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { MAP_ATTRIBUTION } from '../credits';
 import { useOfflineMapStyle } from '../map/offline-map';
@@ -64,13 +64,25 @@ export function RideScreen({ onStopped }: { onStopped: () => void }) {
     return () => clearTimeout(timer);
   }, [following, overview]);
 
+  // 画面を消している間は描き直さない。地図の描き直しで、裏での位置の処理を遅らせないため（設計書 3.4）
+  const [appActive, setAppActive] = useState(() => AppState.currentState === 'active');
   useEffect(() => {
-    const timer = setInterval(() => {
+    const subscription = AppState.addEventListener('change', (state) =>
+      setAppActive(state === 'active'),
+    );
+    return () => subscription.remove();
+  }, []);
+
+  useEffect(() => {
+    if (!appActive) return;
+    const refresh = () => {
       setTrip(currentTrip());
       setNow(Date.now());
-    }, REFRESH_MILLISECONDS);
+    };
+    refresh(); // 画面を付けたら、すぐに今の状態にする
+    const timer = setInterval(refresh, REFRESH_MILLISECONDS);
     return () => clearInterval(timer);
-  }, []);
+  }, [appActive]);
 
   const view = useMemo(
     () => (trip ? progressView(trip.route, trip.state, trip.totalSeconds) : null),
