@@ -37,7 +37,9 @@ const PLANNED = { route: NEW_ROUTE, totalSeconds: 120 };
 
 test('計算し直せたら、新しいルートに替え、回数を数え、「案内を始めます」は鳴らさない', () => {
   const trip = testTrip();
+
   const rerouted = tripAfterReroute(trip, PLANNED, 1_000);
+
   assert.equal(rerouted.route, NEW_ROUTE);
   assert.equal(rerouted.totalSeconds, 120);
   assert.deepEqual(rerouted.destination, trip.destination);
@@ -51,23 +53,32 @@ test('計算し直せたら、新しいルートに替え、回数を数え、�
   assert.equal(rerouted.state.progress.acquired, true, '走っている途中なので、乗るのを待たない');
 });
 
-test('計算し直したルートの最初の曲がる所が遠ければ「ルートを計算し直しました」を鳴らす', () => {
-  assert.deepEqual(rerouteClipIds(NEW_ROUTE), [REROUTED_CLIP_ID]);
-});
-
-test('最初の曲がる所がすぐ先（100m 以内）なら「ルートを計算し直しました」を鳴らさない（曲がる案内を遅らせない）', () => {
+/** 最初の曲がる所までの距離だけを変えたルート */
+function routeWithFirstTurnAt(meters: number) {
   const [first, ...rest] = NEW_ROUTE.maneuvers;
-  const nearTurn = { ...NEW_ROUTE, maneuvers: [{ ...first, distanceAlongMeters: 15 }, ...rest] };
-  assert.deepEqual(rerouteClipIds(nearTurn), []);
-  const atLimit = { ...NEW_ROUTE, maneuvers: [{ ...first, distanceAlongMeters: 100 }, ...rest] };
-  assert.deepEqual(rerouteClipIds(atLimit), []);
-  const justBeyond = { ...NEW_ROUTE, maneuvers: [{ ...first, distanceAlongMeters: 101 }, ...rest] };
-  assert.deepEqual(rerouteClipIds(justBeyond), [REROUTED_CLIP_ID]);
-});
+  return { ...NEW_ROUTE, maneuvers: [{ ...first, distanceAlongMeters: meters }, ...rest] };
+}
+
+for (const [meters, expected] of [
+  [200, [REROUTED_CLIP_ID]],
+  [101, [REROUTED_CLIP_ID]],
+  [100, []],
+  [15, []],
+] as const) {
+  test(`計算し直したルートの最初の曲がる所が ${meters}m 先なら「ルートを計算し直しました」を${expected.length ? '鳴らす' : '鳴らさない（曲がる案内を遅らせない）'}`, () => {
+    const route = routeWithFirstTurnAt(meters);
+
+    const clipIds = rerouteClipIds(route);
+
+    assert.deepEqual(clipIds, expected);
+  });
+}
 
 test('計算し直せなかったら、失敗を覚える（ルートと回数はそのまま）', () => {
   const trip = { ...testTrip(), lastRerouteFailed: false };
+
   const failed = tripAfterRerouteFailure(trip, 2_000);
+
   assert.equal(failed.route, TEST_ROUTE);
   assert.equal(failed.rerouteCount, 2);
   assert.equal(failed.lastRerouteFailed, true);
@@ -75,19 +86,45 @@ test('計算し直せなかったら、失敗を覚える（ルートと回数�
 });
 
 test('計算し直す間に「停止」が押されたら、答えを当てはめない（Issue #18）', () => {
-  assert.equal(rerouteResultApplies(5, 6, null), false);
-  assert.equal(rerouteDiscardReason(null), 'stopped');
+  const currentTrip = null;
+
+  const applies = rerouteResultApplies(5, 6, currentTrip);
+
+  assert.equal(applies, false);
+});
+
+test('「停止」で当てはめなかったときの理由は stopped', () => {
+  const reason = rerouteDiscardReason(null);
+
+  assert.equal(reason, 'stopped');
 });
 
 test('計算し直す間に別の走行が始まっていたら、前の走行の答えで上書きしない', () => {
-  assert.equal(rerouteResultApplies(5, 7, testTrip()), false);
-  assert.equal(rerouteDiscardReason(testTrip()), 'replaced');
+  const currentTrip = testTrip();
+
+  const applies = rerouteResultApplies(5, 7, currentTrip);
+
+  assert.equal(applies, false);
+});
+
+test('別の走行が始まって当てはめなかったときの理由は replaced', () => {
+  const reason = rerouteDiscardReason(testTrip());
+
+  assert.equal(reason, 'replaced');
 });
 
 test('計算し直す間に「声」のボタンを押しただけ（走行のオブジェクトが作り直された）なら、答えを当てはめる', () => {
-  const trip = testTrip();
-  const muted = { ...trip, voiceMuted: true };
-  assert.notEqual(muted, trip);
-  assert.equal(rerouteResultApplies(5, 5, muted), true);
-  assert.equal(tripAfterReroute(muted, PLANNED, 1_000).voiceMuted, true);
+  const muted = { ...testTrip(), voiceMuted: true };
+
+  const applies = rerouteResultApplies(5, 5, muted);
+
+  assert.equal(applies, true);
+});
+
+test('「声」を消していた走行に答えを当てはめても、声は消えたまま', () => {
+  const muted = { ...testTrip(), voiceMuted: true };
+
+  const rerouted = tripAfterReroute(muted, PLANNED, 1_000);
+
+  assert.equal(rerouted.voiceMuted, true);
 });

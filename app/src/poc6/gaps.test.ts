@@ -15,7 +15,8 @@ test('鳴り終わりから次の鳴り始めまでの間を測る。離れす�
     '壊れた行',
     line('2026-11-26T00:01:00.000Z', 'clip-play', 'joined-far-left'),
   ];
-  assert.deepEqual(clipGaps(lines), [
-    { fromClipId: 'part-far', toClipId: 'part-left', gapMilliseconds: 120 },
-  ]);
+
+  const gaps = clipGaps(lines);
+
+  assert.deepEqual(gaps, [{ fromClipId: 'part-far', toClipId: 'part-left', gapMilliseconds: 120 }]);
 });

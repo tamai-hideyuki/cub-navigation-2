@@ -71,7 +71,10 @@ function driveWholeRoute(options: DriveOptions): { played: string[]; state: Navi
 const expectedNearClips = route.maneuvers.map((maneuver) => maneuver.clips.near);
 
 test('ルート全体を 40km/h・ずれ 10m で走ると、曲がる案内（near）が全部、順に1回ずつ鳴り、外れの警告は出ない', () => {
-  const { played, state } = driveWholeRoute({ speedMetersPerSecond: 11, noiseMeters: 10 });
+  const options = { speedMetersPerSecond: 11, noiseMeters: 10 };
+
+  const { played, state } = driveWholeRoute(options);
+
   const nearPlayed = played.filter(
     (clipId) => clipId.endsWith('-near') || clipId === COMMON_CLIPS.arrive,
   );
@@ -83,19 +86,24 @@ test('ルート全体を 40km/h・ずれ 10m で走ると、曲がる案内（ne
 });
 
 test('far は、作った曲がる地点のうち 9割以上で鳴る', () => {
-  const { played } = driveWholeRoute({ speedMetersPerSecond: 17, noiseMeters: 10 });
   const farMade = route.maneuvers.filter((maneuver) => maneuver.clips.far !== undefined).length;
+
+  const { played } = driveWholeRoute({ speedMetersPerSecond: 17, noiseMeters: 10 });
+
   const farPlayed = played.filter((clipId) => clipId.endsWith('-far')).length;
   assert.ok(farPlayed >= farMade * 0.9, `far ${farPlayed} / ${farMade}`);
 });
 
 test('2km ごとに 300m 位置が途切れても（トンネル）、near は全部鳴り、誤った警告は出ない', () => {
-  const { played } = driveWholeRoute({
+  const options = {
     speedMetersPerSecond: 17,
     noiseMeters: 15,
     gapEveryMeters: 2000,
     gapLengthMeters: 300,
-  });
+  };
+
+  const { played } = driveWholeRoute(options);
+
   const nearPlayed = played.filter(
     (clipId) => clipId.endsWith('-near') || clipId === COMMON_CLIPS.arrive,
   );

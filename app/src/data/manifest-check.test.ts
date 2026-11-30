@@ -13,34 +13,64 @@ const MANIFEST = JSON.stringify({
   },
 });
 
-test('manifest.json を読む。形が違えば null', () => {
-  assert.equal(parseManifest(MANIFEST)?.osmDate, '2026-11-24T21:21:23Z');
-  assert.equal(parseManifest('{'), null);
-  assert.equal(parseManifest('{"osmDate": "x"}'), null);
-  assert.equal(parseManifest('{"osmDate": "x", "files": {"a": {"path": 1}}}'), null);
+test('manifest.json を読む', () => {
+  const manifest = parseManifest(MANIFEST);
+
+  assert.equal(manifest?.osmDate, '2026-11-24T21:21:23Z');
+});
+
+for (const [label, text] of [
+  ['JSON として壊れている', '{'],
+  ['files が無い', '{"osmDate": "x"}'],
+  ['ファイルの path が文字列でない', '{"osmDate": "x", "files": {"a": {"path": 1}}}'],
+] as const) {
+  test(`manifest.json の形が違えば null（${label}）`, () => {
+    const manifest = parseManifest(text);
+
+    assert.equal(manifest, null);
+  });
+}
+
+test('ファイルがそろっていれば、問題は無い', () => {
+  const manifest = parseManifest(MANIFEST)!;
+  const fileBytes = (path: string) => (path === 'valhalla_tiles.tar' ? 500 : 200);
+
+  const problems = fileProblems(manifest, fileBytes);
+
+  assert.deepEqual(problems, []);
 });
 
 test('ファイルが無い・大きさが違うものを挙げる', () => {
   const manifest = parseManifest(MANIFEST)!;
-  assert.deepEqual(
-    fileProblems(manifest, (path) => (path === 'valhalla_tiles.tar' ? 500 : 200)),
-    [],
-  );
-  assert.deepEqual(
-    fileProblems(manifest, (path) => (path === 'valhalla_tiles.tar' ? null : 199)),
-    ['valhalla_tiles.tar が無い', 'map/kansai.pmtiles の大きさが違う（写す途中で止まった？）'],
-  );
+  const fileBytes = (path: string) => (path === 'valhalla_tiles.tar' ? null : 199);
+
+  const problems = fileProblems(manifest, fileBytes);
+
+  assert.deepEqual(problems, [
+    'valhalla_tiles.tar が無い',
+    'map/kansai.pmtiles の大きさが違う（写す途中で止まった？）',
+  ]);
 });
 
 test('地図の日付は日本の日付で、何日前かを付ける', () => {
   // UTC の 11/24 21:21 は、日本の 11/25 6:21
-  assert.equal(
-    mapDateLabel('2026-11-24T21:21:23Z', new Date('2026-11-26T12:00:00+09:00')),
-    '地図 2026/11/25（1日前）',
-  );
-  assert.equal(
-    mapDateLabel('2026-11-24T21:21:23Z', new Date('2026-11-25T07:00:00+09:00')),
-    '地図 2026/11/25（今日）',
-  );
-  assert.equal(mapDateLabel('?', new Date()), '地図の日付が分からない');
+  const now = new Date('2026-11-26T12:00:00+09:00');
+
+  const label = mapDateLabel('2026-11-24T21:21:23Z', now);
+
+  assert.equal(label, '地図 2026/11/25（1日前）');
+});
+
+test('地図の日付が今日なら「今日」', () => {
+  const now = new Date('2026-11-25T07:00:00+09:00');
+
+  const label = mapDateLabel('2026-11-24T21:21:23Z', now);
+
+  assert.equal(label, '地図 2026/11/25（今日）');
+});
+
+test('地図の日付が読めなければ、分からないと出す', () => {
+  const label = mapDateLabel('?', new Date());
+
+  assert.equal(label, '地図の日付が分からない');
 });
