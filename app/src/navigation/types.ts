@@ -29,7 +29,11 @@ export type Maneuver = {
   pointIndex: number; // geometry の何番目の点か
   direction: TurnDirection;
   roadName: string | null;
-  clips: { far?: ClipId; near: ClipId };
+  /**
+   * far は 300m 手前、near は 50m 手前。ahead は前の曲がる所を曲がり終わった後（最初の曲がる所は案内を始めたとき）に、
+   * ここまでの距離と向きを言う（「次は、1.5キロ先、左です」）。前の曲がる所から近いときは無い
+   */
+  clips: { far?: ClipId; near: ClipId; ahead?: ClipId };
 };
 
 export type Route = {
@@ -41,8 +45,11 @@ export type Route = {
   maneuvers: Maneuver[];
   /** どこで作ったルートか。computedAt はルートごとに違う値にする（保存した進み具合がどのルートのものかを見分ける） */
   source: { engine: string; osmDate: string; computedAt: string };
-  /** 案内の ID（turn-0003-far など）→ 鳴らす声のファイルの ID（joined-far-left など）。無い ID はそのまま鳴らす */
-  clipAudio?: Record<ClipId, ClipId>;
+  /**
+   * 案内の ID（turn-0003-far など）→ 鳴らす声のファイルの ID（joined-far-left など）。並びなら前から順に鳴らす。
+   * 無い ID はそのまま鳴らす
+   */
+  clipAudio?: Record<ClipId, ClipId | ClipId[]>;
 };
 
 export type ProgressState = {
@@ -92,6 +99,10 @@ export type NavigationConfiguration = {
   nearAnnouncementMinimumMeters: number;
   /** ルートの終わりからまっすぐこの距離に入ったら、到着の案内が鳴っていなくても着いたことにする */
   arrivalMeters: number;
+  /** 曲がる所をこれだけ過ぎたら「曲がり終わった」として、次の曲がる所までの距離を言う（ahead） */
+  aheadAfterTurnMeters: number;
+  /** 曲がり終わってからこれより進んでしまっていたら（位置が途切れたなど）、言う距離がずれるので ahead を鳴らさない */
+  aheadWindowMeters: number;
 };
 
 // 閾値の根拠は設計書 4章
@@ -108,6 +119,8 @@ export const DEFAULT_CONFIGURATION: NavigationConfiguration = {
   nearAnnouncementMeters: 50,
   nearAnnouncementMinimumMeters: 10,
   arrivalMeters: 30,
+  aheadAfterTurnMeters: 30,
+  aheadWindowMeters: 150,
 };
 
 export const COMMON_CLIPS = {

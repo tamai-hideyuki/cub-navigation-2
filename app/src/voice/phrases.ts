@@ -53,6 +53,62 @@ export function guidanceClips(
     : [`part-${distance}`, `part-${direction}`];
 }
 
+/**
+ * 次の曲がる所までの距離の言い方（「次は、1.5キロ先、」）。曲がり終わった後と、案内を始めたときに、
+ * 向きの声（「左です」）の前に付けて鳴らす。ぴったりの数を言うと声が増えるので丸める:
+ * 1km 未満は 100m・10km 未満は 0.5km・30km 未満は 1km・それより先は 5km ごと。100km より先は「100キロ以上先」
+ */
+export const AHEAD_MAXIMUM_METERS = 100_000;
+export const AHEAD_OVER_MAXIMUM_CLIP_ID = 'ahead-over';
+
+function aheadStepMeters(meters: number): number {
+  if (meters < 1_000) return 100;
+  if (meters < 10_000) return 500;
+  if (meters < 30_000) return 1_000;
+  return 5_000;
+}
+
+/** 距離を丸めた値（m）。100km より先は null */
+export function roundAheadMeters(meters: number): number | null {
+  const step = aheadStepMeters(meters);
+  const rounded = Math.max(100, Math.round(meters / step) * step);
+  return rounded > AHEAD_MAXIMUM_METERS ? null : rounded;
+}
+
+/** 距離の声の ID（ahead-1500 など） */
+export function aheadClipId(meters: number): ClipId {
+  const rounded = roundAheadMeters(meters);
+  return rounded === null ? AHEAD_OVER_MAXIMUM_CLIP_ID : `ahead-${rounded}`;
+}
+
+/** 作る距離の声の全部（丸めた後の値） */
+export function aheadStepsMeters(): number[] {
+  const steps: number[] = [];
+  for (let meters = 100; meters <= AHEAD_MAXIMUM_METERS; meters += aheadStepMeters(meters)) {
+    steps.push(meters);
+  }
+  return steps;
+}
+
+function distanceSpeech(meters: number): string {
+  if (meters < 1_000) return `${meters}メートル`;
+  const kilometers = meters / 1_000;
+  return `${Number.isInteger(kilometers) ? kilometers : kilometers.toFixed(1)}キロ`;
+}
+
+/** すぐ先（300m 未満）にまた曲がるときに、「まもなく、右です」の後ろに続ける声 */
+export const THEN_SOON_TEXT = 'その先すぐ、';
+
+/** 次の曲がる所の案内の声（距離の声 → 向きの声の順に鳴らす） */
+export function aheadClips(meters: number, direction: TurnDirection): ClipId[] {
+  return [aheadClipId(meters), `part-${direction}`];
+}
+
+/** 「その先すぐ、左です」の声 */
+export function thenSoonClipId(direction: TurnDirection): ClipId {
+  return `then-soon-${direction}`;
+}
+
 /** 作る声の全部（ID → 読む文） */
 export function allPhrases(): Record<ClipId, string> {
   const phrases: Record<ClipId, string> = { ...COMMON_TEXT };
@@ -65,6 +121,13 @@ export function allPhrases(): Record<ClipId, string> {
       phrases[`joined-${distance}-${direction}`] =
         DISTANCE_TEXT[distance] + DIRECTION_TEXT[direction];
     }
+  }
+  for (const meters of aheadStepsMeters()) {
+    phrases[`ahead-${meters}`] = `次は、${distanceSpeech(meters)}先、`;
+  }
+  phrases[AHEAD_OVER_MAXIMUM_CLIP_ID] = `次は、${distanceSpeech(AHEAD_MAXIMUM_METERS)}以上先、`;
+  for (const direction of directions) {
+    phrases[thenSoonClipId(direction)] = THEN_SOON_TEXT + DIRECTION_TEXT[direction];
   }
   return phrases;
 }

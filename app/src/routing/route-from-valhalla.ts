@@ -3,6 +3,11 @@
 // - 直進・合流などは案内しない
 // - 前の曲がる所から 30m 未満なら案内しない（交差点の中の小さな折れ）。到着は必ず残す
 // - 前の曲がる所から 400m 未満なら far（300m 手前）を鳴らさない
+// 次の曲がる所までの距離の案内（設計書 4 章）:
+// - 次の曲がる所まで 100〜300m なら、near（「まもなく、右です」）の後ろに「その先すぐ、左です」を続ける。
+//   100m 未満は、次の near がすぐに続けて鳴るので足さない（声が長くなり、曲がる所に間に合わなくなる）
+// - 600m 以上、または far が無くて 300m 以上なら、曲がり終わった後に「次は、1.5キロ先、左です」（ahead）。
+//   300〜600m で far があるときは、すぐに far が鳴るので言わない
 import { cumulativeDistances } from '../navigation/geometry.ts';
 import {
   COMMON_CLIPS,
@@ -12,11 +17,17 @@ import {
   type Route,
   type TurnDirection,
 } from '../navigation/types.ts';
+import { aheadClips, thenSoonClipId } from '../voice/phrases.ts';
 import { decodePolyline6 } from './polyline.ts';
 
 const MERGE_DISTANCE_METERS = 30;
 const FAR_ANNOUNCEMENT_MINIMUM_GAP_METERS =
   DEFAULT_CONFIGURATION.farAnnouncementMeters + DEFAULT_CONFIGURATION.nearAnnouncementMeters * 2;
+/** 次の曲がる所までこの間なら、near の後ろに「その先すぐ、」を続ける */
+export const THEN_SOON_MINIMUM_GAP_METERS = 100;
+export const THEN_SOON_MAXIMUM_GAP_METERS = 300;
+/** 次の曲がる所までこれ以上あれば、曲がり終わった後に距離を言う（far があっても） */
+export const AHEAD_MINIMUM_GAP_METERS = 600;
 
 /**
  * Valhalla の案内の種類（maneuver.type）→ 向き。入っていない種類は案内しない
@@ -90,22 +101,44 @@ export function routeFromValhalla(response: unknown, name: string, source: Route
     selected.push(turnPoint);
   }
 
-  const clipAudio: Record<ClipId, ClipId> = {};
+  const clipAudio: Record<ClipId, ClipId | ClipId[]> = {};
+  const distanceAt = (order: number) =>
+    order < 0 ? 0 : cumulativeMeters[selected[order].pointIndex];
   const maneuvers = selected.map((turnPoint, order): Maneuver => {
     const id = maneuverId(order);
-    const distanceAlongMeters = cumulativeMeters[turnPoint.pointIndex];
-    const previousDistance = order === 0 ? 0 : cumulativeMeters[selected[order - 1].pointIndex];
-    const hasFar = distanceAlongMeters - previousDistance >= FAR_ANNOUNCEMENT_MINIMUM_GAP_METERS;
+    const distanceAlongMeters = distanceAt(order);
+    const gapMeters = distanceAlongMeters - distanceAt(order - 1);
+    const hasFar = gapMeters >= FAR_ANNOUNCEMENT_MINIMUM_GAP_METERS;
     const clips: Maneuver['clips'] = { near: `${id}-near` };
+    const following = selected[order + 1];
     if (turnPoint.direction === 'arrive') {
       // 着く 50m 手前で「目的地に着きました」（前の版と同じ）
       clipAudio[clips.near] = COMMON_CLIPS.arrive;
+    } else if (
+      following !== undefined &&
+      distanceAt(order + 1) - distanceAlongMeters >= THEN_SOON_MINIMUM_GAP_METERS &&
+      distanceAt(order + 1) - distanceAlongMeters < THEN_SOON_MAXIMUM_GAP_METERS
+    ) {
+      // 曲がった後では次の案内が間に合わないので、曲がる前に続けて言う
+      clipAudio[clips.near] = [
+        `joined-near-${turnPoint.direction}`,
+        thenSoonClipId(following.direction),
+      ];
     } else {
       clipAudio[clips.near] = `joined-near-${turnPoint.direction}`;
     }
     if (hasFar) {
       clips.far = `${id}-far`;
       clipAudio[clips.far] = `joined-far-${turnPoint.direction}`;
+    }
+    if (
+      gapMeters >= AHEAD_MINIMUM_GAP_METERS ||
+      (!hasFar && gapMeters >= THEN_SOON_MAXIMUM_GAP_METERS)
+    ) {
+      // 言う距離は、鳴らす所（前の曲がる所を少し過ぎた所。最初の曲がる所はルートの始まり）から
+      const startOffset = order === 0 ? 0 : DEFAULT_CONFIGURATION.aheadAfterTurnMeters;
+      clips.ahead = `${id}-ahead`;
+      clipAudio[clips.ahead] = aheadClips(gapMeters - startOffset, turnPoint.direction);
     }
     return {
       id,
@@ -129,7 +162,10 @@ export function routeFromValhalla(response: unknown, name: string, source: Route
   };
 }
 
-/** 案内の ID（turn-0003-far など）を、鳴らす声のファイルの ID（joined-far-left など）に直す。共通の声はそのまま */
+/**
+ * 案内の ID（turn-0003-far など）を、鳴らす声のファイルの ID（joined-far-left など）に直す。
+ * 1つの案内が2つの声になることがある（「次は、1.5キロ先、」→「左です」）。共通の声はそのまま
+ */
 export function audioClipIds(route: Route, clipIds: ClipId[]): ClipId[] {
-  return clipIds.map((clipId) => route.clipAudio?.[clipId] ?? clipId);
+  return clipIds.flatMap((clipId) => route.clipAudio?.[clipId] ?? clipId);
 }

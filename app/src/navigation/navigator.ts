@@ -180,7 +180,7 @@ export function updateOffRoute(
   return { offRoute: next, clipIds: [] };
 }
 
-/** 4.3 案内。次の曲がる地点の手前 300m（far）と 50m（near）で鳴らす */
+/** 4.3 案内。次の曲がる地点の手前 300m（far）と 50m（near）、前の曲がる所を曲がり終わった後（ahead）に鳴らす */
 export function updateAnnouncements(
   route: Route,
   progress: ProgressState,
@@ -197,6 +197,22 @@ export function updateAnnouncements(
 
   const remainingMeters = maneuver.distanceAlongMeters - progress.distanceAlongMeters;
   const clipIds: ClipId[] = [];
+  // 前の曲がる所を曲がり終わった所（最初の曲がる所はルートの始まり）で、ここまでの距離を言う。
+  // 言う距離はその所から測ってあるので、そこから大きく進んでいたら言わない
+  const ahead = maneuver.clips.ahead;
+  if (ahead !== undefined && !playedClipIds.has(ahead)) {
+    const index = route.maneuvers.indexOf(maneuver);
+    const aheadFromMeters =
+      index === 0
+        ? 0
+        : route.maneuvers[index - 1].distanceAlongMeters + configuration.aheadAfterTurnMeters;
+    if (
+      progress.distanceAlongMeters >= aheadFromMeters &&
+      progress.distanceAlongMeters <= aheadFromMeters + configuration.aheadWindowMeters
+    ) {
+      clipIds.push(ahead);
+    }
+  }
   const far = maneuver.clips.far;
   if (
     far !== undefined &&

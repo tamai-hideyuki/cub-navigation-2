@@ -401,3 +401,86 @@ test('リグレッション: いろいろな走り方の step の出力', (conte
   }
   context.assert.snapshot(traces);
 });
+
+// 次の曲がる所までの距離を言う案内（ahead）。L 字のルートの左折（1000m 先）と到着（その 1000m 先）に付ける
+const ROUTE_WITH_AHEAD = {
+  ...route,
+  maneuvers: [
+    { ...route.maneuvers[0], clips: { ...route.maneuvers[0].clips, ahead: 'turn-000-ahead' } },
+    { ...route.maneuvers[1], clips: { ...route.maneuvers[1].clips, ahead: 'turn-001-ahead' } },
+  ],
+};
+
+function driveRoute(
+  routeToDrive: typeof route,
+  points: [number, number][],
+  state: NavigationState = initialState(routeToDrive),
+) {
+  const played: string[] = [];
+  points.forEach(([east, north], second) => {
+    const output = step(routeToDrive, state, readingAt(east, north, second));
+    state = output.state;
+    played.push(...output.clipIds);
+  });
+  return played;
+}
+
+test('案内を始めたときに最初の曲がる所までの距離を、曲がり終わった後に次の曲がる所までの距離を、1回ずつ言う', () => {
+  assert.deepEqual(driveRoute(ROUTE_WITH_AHEAD, pathAlongTestRoute(10)), [
+    'common-start',
+    'turn-000-ahead',
+    'turn-000-far',
+    'turn-000-near',
+    'turn-001-ahead',
+    'common-arrive',
+  ]);
+});
+
+test('曲がり終わった後の案内は、曲がる所を 30m 過ぎてから鳴らす', () => {
+  const points: [number, number][] = [
+    [900, 3],
+    [960, 3],
+    [997, 20],
+    [997, 29],
+  ];
+  assert.ok(!driveRoute(ROUTE_WITH_AHEAD, points).includes('turn-001-ahead'), '29m ではまだ');
+  assert.ok(driveRoute(ROUTE_WITH_AHEAD, [...points, [997, 31]]).includes('turn-001-ahead'));
+});
+
+test('曲がり終わってから大きく進んでいたら（位置が途切れた）、距離がずれるので言わない', () => {
+  const points: [number, number][] = [
+    [900, 3],
+    [960, 3],
+    [997, 20],
+    [997, 400],
+    [997, 500],
+  ];
+  assert.ok(!driveRoute(ROUTE_WITH_AHEAD, points).includes('turn-001-ahead'));
+});
+
+test('計算し直した直後は、「案内を始めます」の代わりに最初の曲がる所までの距離を言う', () => {
+  const played = driveRoute(
+    ROUTE_WITH_AHEAD,
+    [
+      [0, 3],
+      [10, 3],
+    ],
+    stateAfterReroute(ROUTE_WITH_AHEAD),
+  );
+  assert.deepEqual(played, ['turn-000-ahead']);
+});
+
+test('ルートを外れている間は、距離の案内も鳴らさない', () => {
+  const points: [number, number][] = [
+    [900, 3],
+    [960, 3],
+    [997, 5],
+    [1100, 40],
+    [1100, 50],
+    [1100, 60],
+    [1100, 70],
+  ];
+  const played = driveRoute(ROUTE_WITH_AHEAD, points);
+  assert.ok(played.includes('common-offroute'), played.join(' '));
+  assert.ok(!played.includes('turn-001-ahead'), played.join(' '));
+});
