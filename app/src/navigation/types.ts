@@ -1,5 +1,6 @@
 // ナビの型（設計書 2.1）。画面・音声・位置の取得には依存しない
 
+// GPSから届いた位置１回分。緯度・経度・精度・速さ・届いた時刻を持つ
 export type LocationReading = {
   latitude: number;
   longitude: number;
@@ -8,8 +9,10 @@ export type LocationReading = {
   timestampMilliseconds: number;
 };
 
+// 鳴らす声の名前
 export type ClipId = string; // 例 "turn-042-far", "common-offroute"
 
+// 曲がる向き。右・左・斜め左・急な右・左に寄る・Uターン・ロータリー・到着など
 export type TurnDirection =
   | 'left'
   | 'right'
@@ -23,6 +26,7 @@ export type TurnDirection =
   | 'roundabout'
   | 'arrive';
 
+// ルート上の曲がる所一つ（出発からそこまでの距離・道の線の何番目の点か・向き・道の名前・そこで鳴らす声）
 export type Maneuver = {
   id: string; // "turn-042"
   distanceAlongMeters: number; // 出発からこの地点までの道なりの距離
@@ -36,6 +40,7 @@ export type Maneuver = {
   clips: { far?: ClipId; near: ClipId; ahead?: ClipId };
 };
 
+// ルート全体（全長・道の線・各点までの距離の積み上げ・曲がるところの一覧・どこで作ったか・案内のIDと、実際に鳴らす音声ファイルの対応）
 export type Route = {
   schemaVersion: 1;
   name: string;
@@ -52,14 +57,17 @@ export type Route = {
   clipAudio?: Record<ClipId, ClipId | ClipId[]>;
 };
 
+// ルートをどこまで進んだか
 export type ProgressState = {
   segmentIndex: number; // 今いる区間（geometry[segmentIndex] → [segmentIndex + 1]）
   distanceAlongMeters: number; // 出発からの進み。減らない
   acquired: boolean; // 最初の位置合わせが済んだか
 };
 
+// ルートから外れているかの段階（on:乗っている・suspect:外れたかも・off:外れた）
 export type OffRouteStatus = 'on' | 'suspect' | 'off';
 
+// 外れたかどうかを決めるための数え
 export type OffRouteState = {
   status: OffRouteStatus;
   awayCount: number; // 続けて離れていた回数
@@ -67,6 +75,7 @@ export type OffRouteState = {
   lastWarningMilliseconds: number | null;
 };
 
+// ナビの今の状態をまとめたもので、ファイルに保存される
 export type NavigationState = {
   routeComputedAt: string; // どのルートの状態か。同梱し直したら保存した状態を捨てる
   progress: ProgressState;
@@ -75,6 +84,7 @@ export type NavigationState = {
   lastReadingMilliseconds: number | null;
 };
 
+// 位置を一回処理した結果（新しい状態・今鳴らす声の並び・確かめ用の値：ルートまでの距離・次の曲がるところ・残りの距離）
 export type NavigationOutput = {
   state: NavigationState;
   clipIds: ClipId[]; // 今鳴らすもの。前から順に再生する
@@ -85,6 +95,7 @@ export type NavigationOutput = {
   };
 };
 
+// 判定に使う閾値
 export type NavigationConfiguration = {
   maximumAccuracyMeters: number;
   searchAheadMeters: number;
@@ -106,6 +117,7 @@ export type NavigationConfiguration = {
 };
 
 // 閾値の根拠は設計書 4章
+// 型ではなく、上の型に入れる実際の値
 export const DEFAULT_CONFIGURATION: NavigationConfiguration = {
   maximumAccuracyMeters: 50,
   searchAheadMeters: 2000,
@@ -123,6 +135,7 @@ export const DEFAULT_CONFIGURATION: NavigationConfiguration = {
   aheadWindowMeters: 150,
 };
 
+// 型ではなく値
 export const COMMON_CLIPS = {
   start: 'common-start',
   offRoute: 'common-offroute',
