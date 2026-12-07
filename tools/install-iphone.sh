@@ -5,6 +5,7 @@
 #   IPHONE_UDID=<UDID>  iPhone を選ぶ（1台だけつないでいれば要らない）
 #   SKIP_MAP_UPDATE=1   地図の更新を飛ばす（data/release/ にあるものを写す）
 #   前提: app/ios がある（無ければ APPLE_TEAM_ID=<Team ID> npx expo prebuild -p ios を app/ で動かす）
+#         Rust（cargo と、rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios）
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
@@ -30,8 +31,15 @@ print(real[0] if len(real) == 1 else '')
 fi
 export IPHONE_UDID
 
-# 3. アプリをビルドして入れる
+# 3. 予測のライブラリ（Rust）をビルドする。新しく足したモジュールなら、Pods に入れ直す
+"$ROOT/app/modules/cub-predict/build-rust.sh"
 cd "$ROOT/app/ios"
+if ! grep -q "CubPredict" Podfile.lock 2> /dev/null; then
+  echo "[install-iphone] 予測のモジュールを Pods に入れる（pod install）"
+  pod install > pod-install.log 2>&1 || { tail -20 pod-install.log >&2; fail "pod install に失敗した（記録: app/ios/pod-install.log）"; }
+fi
+
+# 4. アプリをビルドして入れる
 echo "[install-iphone] アプリをビルドしている（記録: app/ios/build-device.log）"
 xcodebuild -workspace CubNavigation2.xcworkspace -scheme CubNavigation2 -configuration Release \
   -destination "id=$IPHONE_UDID" -derivedDataPath build/dd-device -allowProvisioningUpdates build > build-device.log 2>&1 \
@@ -40,5 +48,5 @@ xcrun devicectl device install app --device "$IPHONE_UDID" build/dd-device/Build
   || fail "アプリを入れられなかった（iPhone のロックを外す）"
 echo "[install-iphone] アプリを入れた"
 
-# 4. データを写す（変わったファイルだけ）
+# 5. データを写す（変わったファイルだけ。予測のモデルもここで写す）
 "$ROOT/tools/install-data.sh"

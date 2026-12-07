@@ -18,6 +18,7 @@ import {
   startBackgroundLocationSession,
   stopBackgroundLocationSession,
 } from '../../modules/cub-routing/background-location-session';
+import { loadPredictModel, predictSeconds } from '../../modules/cub-predict';
 import { enqueueClips, prepareAudio } from '../clip-player';
 import { installedOsmDate, readInstalledData } from '../data/manifest';
 import { toLocationReading } from '../location-reading';
@@ -58,6 +59,8 @@ export const TRIP_TASK_NAME = 'cub-navigation-2-trip';
 /** 端末の中のタイル（Mac から tools/install-data.sh で写す。設計書 9 章） */
 export const TILE_EXTRACT_FILE = new File(Paths.document, 'valhalla_tiles.tar');
 const ROUTE_FILE = new File(Paths.document, 'trip-route.json');
+/** 曲がる所まで何秒かを予測するモデル（Mac の tools/ride-review の train で作り、tools/install-data.sh で写す） */
+const PREDICT_MODEL_FILE = new File(Paths.document, 'predict-model.json');
 const STATE_FILE = new File(Paths.document, 'trip-state.json');
 
 /** 着いてからこの時間たったら、位置の取得を止める（電池のため）。画面は「着きました」のまま */
@@ -336,6 +339,10 @@ async function handleLocations(locations: Location.LocationObject[]): Promise<vo
       writeTripLog('location', {
         ...rawLocation(location),
         navigation: navigationRecord(before, output),
+        predictedSeconds: shadowPredictedSeconds(
+          output.debug.remainingMeters,
+          reading.speedMetersPerSecond,
+        ),
       });
       const audio = audioClipIds(trip.route, output.clipIds);
       // 声が鳴ったかではなく、ナビの本体の判断で決める（目的地の近くまで来たら着いたことにする。Issue #17）
@@ -486,6 +493,7 @@ export async function startTrip(
   }
   // 前の走行から長く音を出していないと、最初の声が鳴らないことがあったので、音の設定をし直す（Issue #8）
   await prepareAudio({ refresh: true });
+  predictModelTried = false; // 走行の間にモデルを写し直していたら、新しい方を読む
   tripSerial++;
   trip = {
     destination,
@@ -524,6 +532,40 @@ export async function startTrip(
   await startLocationUpdates('start');
   await startHeadingLog();
   writeLog('trip-start', { kilometers: Math.round(planned.route.totalMeters / 100) / 10 });
+}
+
+let predictModelTried = false;
+
+/** 予測のモデルを一度だけ読み込む（バックグラウンドで起こされたときも、最初の位置で読む） */
+function ensurePredictModel(): void {
+  if (predictModelTried) return;
+  predictModelTried = true;
+  try {
+    if (!PREDICT_MODEL_FILE.exists) {
+      writeLog('predict-model', { loaded: false, reason: 'no-file' });
+      return;
+    }
+    writeLog('predict-model', { loaded: loadPredictModel(PREDICT_MODEL_FILE.textSync()) });
+  } catch (error) {
+    writeLog('predict-model', { loaded: false, reason: String(error) });
+  }
+}
+
+/**
+ * 曲がる所まで何秒かの予測。声には使わず、記録に残して走った後に答えと比べる（tools/ride-review の shadow）。
+ * 予測できないとき（モデルが無い・遅すぎる・遠すぎる）や失敗したときは null で、案内は止めない
+ */
+function shadowPredictedSeconds(
+  remainingMeters: number | null,
+  speedMetersPerSecond: number | null,
+): number | null {
+  if (remainingMeters === null || speedMetersPerSecond === null) return null;
+  ensurePredictModel();
+  try {
+    return predictSeconds(remainingMeters, speedMetersPerSecond);
+  } catch {
+    return null;
+  }
 }
 
 async function startLocationUpdates(reason: 'start' | 'resume'): Promise<void> {

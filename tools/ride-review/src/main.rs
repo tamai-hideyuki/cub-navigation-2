@@ -14,6 +14,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 /// JSON などを Rust の型に変える仕組み（serde）の、「読み込める」という印
 use serde::Deserialize;
+/// 予測のライブラリ（iPhone と同じコード）。ニューラルネットの形と、予測する範囲の決まり
+use cub_predict::{INPUT_COUNT, MAXIMUM_REMAINING_METERS, MINIMUM_SPEED, Mlp, inputs};
 
 /// 出来事の種類。enum は「中に並べたどれか 1 つ」という型（TS の | でつないだ型にあたる）
 /// tag = "event" は、JSON の "event" の値を見て、どれにするかを決めるという指示
@@ -46,6 +48,10 @@ enum Event {
         speed: Option<f64>,
         /// ナビが処理した結果。使わなかった位置（dropped）には無い
         navigation: Option<Navigation>,
+        /// iPhone の中のニューラルネットが予測した、曲がる所までの秒数（声には使わず、記録に残すだけ）
+        /// 予測を入れる前の記録や、予測しない点（遅い・遠い）には無い
+        #[serde(rename = "predictedSeconds")]
+        predicted_seconds: Option<f64>,
     },
     /// 上に無い出来事（announce など）は全部ここに入る。これが無いと知らない行で止まる
     #[serde(other)]
@@ -158,6 +164,8 @@ struct Point {
     remaining: Option<f64>,
     /// ルートに乗っているか
     on_route: bool,
+    /// iPhone の中で予測した秒数
+    predicted: Option<f64>,
 }
 
 /// 学習用の組 1 つ。「残りの距離・速さ」から「曲がる所まで何秒か」を当てる
@@ -197,8 +205,6 @@ impl Skip {
     }
 }
 
-/// これより遠い曲がる所は、組にしない（m）
-const MAXIMUM_REMAINING_METERS: f64 = 1000.0;
 /// 位置がこれより長く途切れたら、答えの秒数が当てにならないので組にしない（秒）
 const MAXIMUM_GAP_SECONDS: f64 = 30.0;
 
@@ -207,7 +213,7 @@ fn points(lines: &[LogLine]) -> Vec<Point> {
     let mut points: Vec<Point> = Vec::new();
     for line in lines {
         // if let で、Location で navigation があるときだけ中に入る
-        if let Event::Location { timestamp, speed, navigation: Some(navigation) } = &line.event {
+        if let Event::Location { timestamp, speed, navigation: Some(navigation), predicted_seconds } = &line.event {
             if !navigation.used {
                 continue;
             }
@@ -219,6 +225,7 @@ fn points(lines: &[LogLine]) -> Vec<Point> {
                 maneuver: navigation.next_maneuver_id.clone(),
                 remaining: navigation.remaining_meters,
                 on_route: navigation.off_route.status == "on",
+                predicted: *predicted_seconds,
             });
         }
     }
@@ -358,9 +365,6 @@ fn read_rows(path: &str) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-/// これより遅い点（止まっている・歩くほど）は、学びにも試しにも使わない（m/s。3.6 km/h）
-/// 止まっている間は、いつ動き出すかが位置と速さからは分からず、答えが数百秒にもなるため
-const MINIMUM_SPEED: f64 = 1.0;
 /// 新しい方からこの本数の走行を、試す用にする（残りで学ぶ）
 const TEST_RIDE_COUNT: usize = 2;
 
@@ -443,6 +447,175 @@ fn train_linear(xs: &[[f64; FEATURE_COUNT]], ys: &[f64], epochs: usize, learning
     model
 }
 
+/// 平均とばらつき（標準偏差）。ばらつきが 0（全部同じ値）なら、0 で割らないように 1 にする
+fn mean_and_deviation(values: &[f64]) -> (f64, f64) {
+    let count = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / count;
+    let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / count;
+    (mean, if variance > 0.0 { variance.sqrt() } else { 1.0 })
+}
+
+/// 決まった種から、毎回同じ並びの「でたらめな数」を作る（xorshift という作り方）
+/// 外の道具（rand）を使わずに、学ぶたびに結果が同じになるようにするため
+struct Random(u64);
+
+impl Random {
+    /// &mut self は「自分を書き換える」。次の数を作るたびに、中の状態が進む
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        // ^ は排他的論理和、<< と >> はビットをずらす
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    /// -1 以上 1 未満の数
+    fn next_signed(&mut self) -> f64 {
+        // 上の 53 ビットを使って 0 以上 1 未満にし、-1〜1 に広げる
+        let unit = (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+        unit * 2.0 - 1.0
+    }
+
+    /// 並びを混ぜる（Fisher–Yates）。<T> は「中身の型は何でもよい」という意味（ジェネリクス）
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        // (1..len).rev() は「len - 1 から 1 まで、逆順に」
+        for i in (1..items.len()).rev() {
+            let j = (self.next_u64() % (i as u64 + 1)) as usize;
+            items.swap(i, j);
+        }
+    }
+}
+
+/// ニューラルネットの重みそれぞれについて、「誤差を小さくするには、どちらにどれだけ動かすか」（勾配）
+struct Gradients {
+    hidden_weights: Vec<[f64; INPUT_COUNT]>,
+    hidden_biases: Vec<f64>,
+    output_weights: Vec<f64>,
+    output_bias: f64,
+}
+
+impl Gradients {
+    /// 全部 0 の勾配（中間の層の数 size）
+    fn zeros(size: usize) -> Gradients {
+        Gradients {
+            hidden_weights: vec![[0.0; INPUT_COUNT]; size],
+            hidden_biases: vec![0.0; size],
+            output_weights: vec![0.0; size],
+            output_bias: 0.0,
+        }
+    }
+
+    /// 別の勾配を足し込む（ひとまとまりの組の分を合計するため）
+    fn add(&mut self, other: &Gradients) {
+        for j in 0..self.hidden_biases.len() {
+            for k in 0..INPUT_COUNT {
+                self.hidden_weights[j][k] += other.hidden_weights[j][k];
+            }
+            self.hidden_biases[j] += other.hidden_biases[j];
+            self.output_weights[j] += other.output_weights[j];
+        }
+        self.output_bias += other.output_bias;
+    }
+}
+
+/// 組 1 つの勾配を、逆伝播で求める。誤差は (予測 - 答え)² / 2（そろえた形）
+///
+/// 前向き: z_j = Σ_k 中間の重み_jk × x_k + 中間のバイアス_j、h_j = tanh(z_j)、予測 = Σ_j 出力の重み_j × h_j + 出力のバイアス
+/// 逆向き（後ろから順に、連鎖律で微分を掛けていく）:
+///   予測で微分 … d = 予測 - 答え
+///   出力の重み_j … d × h_j、出力のバイアス … d
+///   h_j で微分 … d × 出力の重み_j。tanh の微分は 1 - tanh² なので、z_j で微分 … d × 出力の重み_j × (1 - h_j²)
+///   中間の重み_jk … (z_j で微分) × x_k、中間のバイアス_j … (z_j で微分)
+fn gradients(model: &Mlp, scaled: &[f64; INPUT_COUNT], target: f64) -> Gradients {
+    let (hidden, output) = model.forward(scaled);
+    let d = output - target;
+    let mut result = Gradients::zeros(hidden.len());
+    for (j, h) in hidden.iter().enumerate() {
+        result.output_weights[j] = d * h;
+        let dz = d * model.output_weights[j] * (1.0 - h * h);
+        result.hidden_biases[j] = dz;
+        for k in 0..INPUT_COUNT {
+            result.hidden_weights[j][k] = dz * scaled[k];
+        }
+    }
+    result.output_bias = d;
+    result
+}
+
+/// ニューラルネットを学ぶときの決まり
+struct MlpSettings {
+    /// 中間の層の数
+    hidden: usize,
+    /// 学ぶ用の組を全部見る回数
+    epochs: usize,
+    /// 一度に勾配を合わせる組の数（ミニバッチ）
+    batch: usize,
+    /// 学びの歩幅
+    learning_rate: f64,
+    /// でたらめな数の種
+    seed: u64,
+}
+
+const MLP_SETTINGS: MlpSettings = MlpSettings { hidden: 8, epochs: 1000, batch: 32, learning_rate: 0.01, seed: 20261207 };
+
+/// ミニバッチの確率的勾配降下法で、ニューラルネットを学ぶ
+/// 1. 重みを小さなでたらめな数で始める（全部 0 だと、中間の層がどれも同じ動きになって学べない）
+/// 2. 組を混ぜて batch 個ずつに分け、その分の勾配の平均だけ、重みを逆向きに動かす
+/// 3. これを epochs 回くり返す
+fn train_mlp(xs: &[[f64; INPUT_COUNT]], ys: &[f64], settings: &MlpSettings) -> Mlp {
+    let mut random = Random(settings.seed);
+    let mut input_means = [0.0; INPUT_COUNT];
+    let mut input_deviations = [1.0; INPUT_COUNT];
+    for k in 0..INPUT_COUNT {
+        let column: Vec<f64> = xs.iter().map(|x| x[k]).collect();
+        (input_means[k], input_deviations[k]) = mean_and_deviation(&column);
+    }
+    let (output_mean, output_deviation) = mean_and_deviation(ys);
+
+    // 入る数が多いほど、和が大きくなりすぎないよう、始めの重みを小さくする
+    let hidden_scale = 1.0 / (INPUT_COUNT as f64).sqrt();
+    let output_scale = 1.0 / (settings.hidden as f64).sqrt();
+    let mut model = Mlp {
+        input_means,
+        input_deviations,
+        hidden_weights: (0..settings.hidden)
+            .map(|_| std::array::from_fn(|_| random.next_signed() * hidden_scale))
+            .collect(),
+        hidden_biases: vec![0.0; settings.hidden],
+        output_weights: (0..settings.hidden).map(|_| random.next_signed() * output_scale).collect(),
+        output_bias: 0.0,
+        output_mean,
+        output_deviation,
+    };
+
+    let scaled: Vec<[f64; INPUT_COUNT]> = xs.iter().map(|x| model.scale(x)).collect();
+    let targets: Vec<f64> = ys.iter().map(|y| (y - output_mean) / output_deviation).collect();
+    let mut order: Vec<usize> = (0..xs.len()).collect();
+
+    for _ in 0..settings.epochs {
+        random.shuffle(&mut order);
+        // chunks(n) は、n 個ずつに分けて順に出す（最後は n 個より少ないことがある）
+        for batch in order.chunks(settings.batch) {
+            let mut total = Gradients::zeros(settings.hidden);
+            for &i in batch {
+                total.add(&gradients(&model, &scaled[i], targets[i]));
+            }
+            let step = settings.learning_rate / batch.len() as f64;
+            for j in 0..settings.hidden {
+                for k in 0..INPUT_COUNT {
+                    model.hidden_weights[j][k] -= step * total.hidden_weights[j][k];
+                }
+                model.hidden_biases[j] -= step * total.hidden_biases[j];
+                model.output_weights[j] -= step * total.output_weights[j];
+            }
+            model.output_bias -= step * total.output_bias;
+        }
+    }
+    model
+}
+
 /// 予測と答えの差（の大きさ）の平均。秒で、外れの大きさが分かる
 /// impl Fn(&Row) -> f64 は「Row を受け取って f64 を返す関数なら何でも」という意味。予測の仕方を差し替えて比べるため
 fn mean_absolute_error(rows: &[&Row], predict: impl Fn(&Row) -> f64) -> f64 {
@@ -460,8 +633,9 @@ fn test_rides(rows: &[Row]) -> Vec<String> {
     rides[start..].to_vec()
 }
 
-/// train のコマンド。古い走行で線形回帰を学び、新しい走行で「距離 ÷ 速さ」と比べる
-fn run_train(path: &str) -> Result<()> {
+/// train のコマンド。古い走行で線形回帰とニューラルネットを学び、新しい走行で「距離 ÷ 速さ」と比べる
+/// model_path があれば、学んだニューラルネットを JSON で書き出す（tools/install-data.sh が iPhone に写す）
+fn run_train(path: &str, model_path: Option<&str>) -> Result<()> {
     let rows: Vec<Row> = read_rows(path)?.into_iter().filter(|row| row.speed >= MINIMUM_SPEED).collect();
     let test = test_rides(&rows);
     // partition は、条件で 2 つに分ける（true の方, false の方）
@@ -474,6 +648,8 @@ fn run_train(path: &str) -> Result<()> {
     let ys: Vec<f64> = train_rows.iter().map(|row| row.seconds).collect();
     let model = train_linear(&xs, &ys, 2000, 0.1);
     let (constant, weights) = model.unscaled();
+    let network_inputs: Vec<[f64; INPUT_COUNT]> = train_rows.iter().map(|row| inputs(row.remaining, row.speed)).collect();
+    let network = train_mlp(&network_inputs, &ys, &MLP_SETTINGS);
     let average = ys.iter().sum::<f64>() / ys.len() as f64;
 
     println!("学ぶ用 {} 組（{} 本）、試す用 {} 組（新しい方から {} 本）", train_rows.len(), count_rides(&train_rows), test_rows.len(), test.len());
@@ -481,10 +657,12 @@ fn run_train(path: &str) -> Result<()> {
     println!();
     println!("平均の外れ（秒）     学ぶ用   試す用");
     // クロージャ（|row| …）を並べて、同じ測り方で比べる
-    let predictors: [(&str, Box<dyn Fn(&Row) -> f64>); 3] = [
+    // predict_seconds は範囲の外なら None だが、ここに来る組は範囲の中なので、None は来ない（来たら 0 秒として大きく外れる）
+    let predictors: [(&str, Box<dyn Fn(&Row) -> f64>); 4] = [
         ("いつも平均を言う", Box::new(|_row: &Row| average)),
         ("距離 ÷ 速さ", Box::new(|row: &Row| row.remaining / row.speed)),
         ("線形回帰", Box::new(|row: &Row| model.predict(&features(row.remaining, row.speed)))),
+        ("ニューラルネット", Box::new(|row: &Row| network.predict_seconds(row.remaining, row.speed).unwrap_or(0.0))),
     ];
     for (name, predict) in &predictors {
         println!(
@@ -493,6 +671,46 @@ fn run_train(path: &str) -> Result<()> {
             mean_absolute_error(&test_rows, predict)
         );
     }
+
+    if let Some(model_path) = model_path {
+        // to_string_pretty は、人が読めるように改行と字下げを入れて JSON にする
+        std::fs::write(model_path, serde_json::to_string_pretty(&network)? + "\n")
+            .with_context(|| format!("{model_path} に書けません"))?;
+        println!();
+        println!("ニューラルネットを {model_path} に書き出した（中間の層 {}、学ぶ用の走行だけで学んだもの）", MLP_SETTINGS.hidden);
+    }
+    Ok(())
+}
+
+/// shadow のコマンド。走行中に iPhone が予測した秒数を、走った後に分かった答えと比べる
+fn run_shadow(paths: &[String]) -> Result<()> {
+    let mut predicted = 0;
+    let mut prediction_errors: Vec<f64> = Vec::new();
+    let mut baseline_errors: Vec<f64> = Vec::new();
+    for path in paths {
+        let points = points(&read_lines(path)?);
+        for i in 0..points.len() {
+            let Some(prediction) = points[i].predicted else {
+                continue;
+            };
+            predicted += 1;
+            // 答えが付けられない点（過ぎる前に記録が終わった、途切れた など）は比べない
+            if let Ok(sample) = label(&points, i) {
+                prediction_errors.push((prediction - sample.seconds).abs());
+                baseline_errors.push((sample.remaining / sample.speed - sample.seconds).abs());
+            }
+        }
+    }
+    if prediction_errors.is_empty() {
+        println!("予測が入っていて、答えも分かる点がありません（予測した点 {predicted}）");
+        return Ok(());
+    }
+    let average = |errors: &[f64]| errors.iter().sum::<f64>() / errors.len() as f64;
+    println!("予測した点 {predicted}、そのうち答えが分かる点 {}", prediction_errors.len());
+    println!();
+    println!("平均の外れ（秒）");
+    println!("距離 ÷ 速さ         {:>8.1}", average(&baseline_errors));
+    println!("iPhone の予測        {:>8.1}", average(&prediction_errors));
     Ok(())
 }
 
@@ -517,7 +735,7 @@ fn ride_name(path: &str) -> &str {
 fn main() -> Result<()> {
     // 引数を全部取る。args[0] はプログラム自身の名前、args[1] がコマンド、その後ろがファイル
     let args: Vec<String> = std::env::args().collect();
-    let usage = "使い方: ride-review check <記録>... / ride-review samples <記録>... / ride-review train <組の CSV>";
+    let usage = "使い方: ride-review check <記録>... / samples <記録>... / train <組の CSV> [モデルの書き出し先] / shadow <記録>...";
     let command = args.get(1).context(usage)?;
     let paths = &args[2..];
     if paths.is_empty() {
@@ -528,7 +746,9 @@ fn main() -> Result<()> {
     match command.as_str() {
         "check" => run_check(paths),
         "samples" => run_samples(paths),
-        "train" => run_train(&paths[0]),
+        // paths.get(1) は「2 つ目があれば Some」。map(String::as_str) で &String を &str にする
+        "train" => run_train(&paths[0], paths.get(1).map(String::as_str)),
+        "shadow" => run_shadow(paths),
         other => bail!("{other} は知らないコマンドです（{usage}）"),
     }
 }
@@ -668,6 +888,7 @@ mod tests {
             maneuver: Some(maneuver.to_string()),
             remaining: Some(remaining),
             on_route: true,
+            predicted: None,
         }
     }
 
@@ -830,5 +1051,101 @@ mod tests {
         assert!((weights[0] - 2.0).abs() < 1e-6, "掛ける数0 {}", weights[0]);
         assert!((weights[1] - 0.5).abs() < 1e-6, "掛ける数1 {}", weights[1]);
         assert!((model.predict(&[10.0, 20.0]) - 33.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn 逆伝播の勾配は少し動かして測った傾きと合う() {
+        // 準備（重みを 1 つずつ少し動かし、誤差の変わり方から傾きを測って比べる。手で書いた逆伝播の確かめの定番）
+        let model = Mlp {
+            input_means: [0.0; INPUT_COUNT],
+            input_deviations: [1.0; INPUT_COUNT],
+            hidden_weights: vec![[0.3, -0.2, 0.5], [-0.4, 0.1, 0.2]],
+            hidden_biases: vec![0.1, -0.3],
+            output_weights: vec![0.7, -0.6],
+            output_bias: 0.05,
+            output_mean: 0.0,
+            output_deviation: 1.0,
+        };
+        let x = [0.5, -1.2, 0.8];
+        let target = 0.3;
+        let loss = |m: &Mlp| (m.forward(&x).1 - target).powi(2) / 2.0;
+        let numeric = |change: &dyn Fn(&mut Mlp)| {
+            let mut moved = model.clone();
+            change(&mut moved);
+            (loss(&moved) - loss(&model)) / 1e-6
+        };
+
+        // 実行
+        let analytic = gradients(&model, &x, target);
+
+        // 確かめ
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-4;
+        assert!(close(analytic.output_bias, numeric(&|m| m.output_bias += 1e-6)));
+        for j in 0..2 {
+            assert!(close(analytic.output_weights[j], numeric(&|m| m.output_weights[j] += 1e-6)));
+            assert!(close(analytic.hidden_biases[j], numeric(&|m| m.hidden_biases[j] += 1e-6)));
+            for k in 0..INPUT_COUNT {
+                assert!(close(analytic.hidden_weights[j][k], numeric(&|m| m.hidden_weights[j][k] += 1e-6)));
+            }
+        }
+    }
+
+    #[test]
+    fn ニューラルネットは曲がった答えを線形回帰より良く学ぶ() {
+        // 準備（答え = 距離 ÷ 速さ。直線では表せない形）
+        let mut xs: Vec<[f64; INPUT_COUNT]> = Vec::new();
+        let mut ys: Vec<f64> = Vec::new();
+        for remaining in (50..=500).step_by(50) {
+            for speed in [2.0, 4.0, 8.0, 12.0] {
+                xs.push([remaining as f64, speed, 0.0]); // 3 つ目（距離 ÷ 速さ）は、わざと 0 にして使わせない
+                ys.push(remaining as f64 / speed);
+            }
+        }
+        let linear_inputs: Vec<[f64; FEATURE_COUNT]> = xs.iter().map(|x| [x[0], x[1]]).collect();
+        let settings = MlpSettings { hidden: 8, epochs: 2000, batch: 8, learning_rate: 0.05, seed: 1 };
+
+        // 実行
+        let network = train_mlp(&xs, &ys, &settings);
+        let linear = train_linear(&linear_inputs, &ys, 2000, 0.1);
+
+        // 確かめ
+        let network_error: f64 = xs.iter().zip(&ys).map(|(x, y)| {
+            let (_, output) = network.forward(&network.scale(x));
+            (output * network.output_deviation + network.output_mean - y).abs()
+        }).sum::<f64>() / ys.len() as f64;
+        let linear_error: f64 = linear_inputs.iter().zip(&ys).map(|(x, y)| (linear.predict(x) - y).abs()).sum::<f64>() / ys.len() as f64;
+        assert!(network_error < linear_error / 3.0, "ニューラルネット {network_error}、線形回帰 {linear_error}");
+    }
+
+    #[test]
+    fn 混ぜても中身は同じで種が同じなら並びも同じ() {
+        // 準備
+        let mut a: Vec<u32> = (0..20).collect();
+        let mut b: Vec<u32> = (0..20).collect();
+
+        // 実行
+        Random(7).shuffle(&mut a);
+        Random(7).shuffle(&mut b);
+
+        // 確かめ
+        assert_eq!(a, b);
+        assert_ne!(a, (0..20).collect::<Vec<u32>>());
+        let mut sorted = a.clone();
+        sorted.sort();
+        assert_eq!(sorted, (0..20).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn 位置の記録から予測した秒数を読む() {
+        // 準備
+        let lines = read(&[
+            r#"{"time":"t1","event":"location","timestamp":1000,"speed":5,"navigation":{"routeComputedAt":"r","used":true,"nextManeuverId":"turn-0001","remainingMeters":120.5,"offRoute":{"status":"on"}},"predictedSeconds":21.5}"#,
+        ]);
+
+        // 実行
+        let points = points(&lines);
+
+        // 確かめ
+        assert_eq!(points[0].predicted, Some(21.5));
     }
 }

@@ -1,5 +1,6 @@
 #!/bin/bash
 # tiles/data/release/ のデータ（ルート用・地図用のタイル、フォント、検索のデータ）を、アプリの Documents に写す（設計書 9 章）
+# 予測のモデル（tiles/data/training/predict-model.json）があれば、それも写す
 # 入っている manifest.json と比べ、sha256 が変わったファイルだけ写す。manifest.json は最後に写す
 #
 # 使い方: tools/install-data.sh             ケーブルでつないだ iPhone（IPHONE_UDID で選べる）
@@ -39,6 +40,13 @@ print(real[0] if len(real) == 1 else '')
 fi
 
 get manifest.json "$WORK/installed.json" || echo '{}' > "$WORK/installed.json"
+
+# 予測のモデル（tools/ride-review の train で作る。数 KB なので、あれば毎回写す。地図のデータとは別）
+MODEL="$ROOT/tiles/data/training/predict-model.json"
+if [ -f "$MODEL" ]; then
+  put "$MODEL" predict-model.json || fail "predict-model.json を写せなかった（アプリを一度開いたか、ケーブルを確かめる）"
+  echo "[install-data] ${where}へ写す: predict-model.json（予測のモデル）"
+fi
 
 # 写すものを決める（パスを1行に1つ）
 /usr/bin/python3 - "$RELEASE" "$WORK/installed.json" > "$WORK/to-copy.txt" << 'EOF'

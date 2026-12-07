@@ -1,0 +1,19 @@
+[package]
+name = "cub-predict"
+version = "0.1.0"
+edition = "2024"
+
+# rlib: Mac の ride-review から Rust のまま使う
+# staticlib: iPhone のアプリに入れる（C の関数として Swift から呼ぶ）
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+# iPhone に入れる版は小さく・速く
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

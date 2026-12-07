@@ -26,3 +26,7 @@ app/assets/map/
 # Rustのビルドで作られるもの
 target/
 
+
+# 予測のライブラリを iPhone 用にビルドしたもの（app/modules/cub-predict/build-rust.sh で作る）
+app/modules/cub-predict/ios/CubPredictRust.xcframework/
+app/modules/cub-predict/build-rust.log
