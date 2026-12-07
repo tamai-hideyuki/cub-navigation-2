@@ -318,6 +318,192 @@ fn run_samples(paths: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// CSV の 1 行（学習用の組 1 つと、どの走行のものか）
+#[derive(Debug, PartialEq)]
+struct Row {
+    ride: String,
+    remaining: f64,
+    speed: f64,
+    seconds: f64,
+}
+
+/// CSV の 1 行を読む。"走行,残り,速さ,秒" の形
+fn parse_row(line: &str) -> Result<Row> {
+    // split(',') は「, で区切った文字列を順に出す」。collect で Vec にまとめる
+    let fields: Vec<&str> = line.split(',').collect();
+    // スライスの形で match すると、「ちょうど 4 つ」かどうかと、取り出しを一度にできる
+    let [ride, remaining, speed, seconds] = fields.as_slice() else {
+        bail!("項目が 4 つではありません: {line}");
+    };
+    Ok(Row {
+        ride: ride.to_string(),
+        // parse は文字列を数にする。どの型にするかは、受け取る側（f64）から Rust が決める
+        remaining: remaining.parse()?,
+        speed: speed.parse()?,
+        seconds: seconds.parse()?,
+    })
+}
+
+/// samples で作った CSV を読む（1 行目の見出しは飛ばす）
+fn read_rows(path: &str) -> Result<Vec<Row>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("{path} を開けません"))?;
+    let mut rows: Vec<Row> = Vec::new();
+    // skip(1) で見出しを飛ばす
+    for (index, line) in text.lines().enumerate().skip(1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        rows.push(parse_row(line).with_context(|| format!("{path} の {} 行目が読めません", index + 1))?);
+    }
+    Ok(rows)
+}
+
+/// これより遅い点（止まっている・歩くほど）は、学びにも試しにも使わない（m/s。3.6 km/h）
+/// 止まっている間は、いつ動き出すかが位置と速さからは分からず、答えが数百秒にもなるため
+const MINIMUM_SPEED: f64 = 1.0;
+/// 新しい方からこの本数の走行を、試す用にする（残りで学ぶ）
+const TEST_RIDE_COUNT: usize = 2;
+
+/// 線形回帰に入れる数の数
+const FEATURE_COUNT: usize = 2;
+
+/// 組から、線形回帰に入れる数を作る
+/// [f64; 2] は「f64 がちょうど 2 つ」という型（配列）
+/// 残りの距離 … 曲がる所までに信号などで待つ分は、距離に比例しやすい
+/// 残り ÷ 速さ … 素朴な計算そのもの。これに掛ける数を学べば「今の速さのままより、少し遅い」などを表せる
+fn features(remaining: f64, speed: f64) -> [f64; FEATURE_COUNT] {
+    [remaining, remaining / speed]
+}
+
+/// 線形回帰のモデル。予測 = bias + weights[0] × 数0 + weights[1] × 数1
+/// ただし学ぶときは、数をそれぞれ「平均を引いて、ばらつき（標準偏差）で割った」形にそろえてから使う
+/// （そろえないと、数百ある距離と数十の秒で、ちょうどよい学びの歩幅が大きく違ってしまう）
+struct Linear {
+    weights: [f64; FEATURE_COUNT],
+    bias: f64,
+    means: [f64; FEATURE_COUNT],
+    deviations: [f64; FEATURE_COUNT],
+}
+
+impl Linear {
+    /// 数をそろえる（平均を引いて、標準偏差で割る）
+    fn scale(&self, x: &[f64; FEATURE_COUNT]) -> [f64; FEATURE_COUNT] {
+        // std::array::from_fn は、0, 1, … 番目ごとに値を作って配列にする
+        std::array::from_fn(|k| (x[k] - self.means[k]) / self.deviations[k])
+    }
+
+    /// 予測する（秒）
+    fn predict(&self, x: &[f64; FEATURE_COUNT]) -> f64 {
+        let scaled = self.scale(x);
+        // zip は 2 つの並びを組にして順に出す。sum で足し合わせる
+        self.bias + self.weights.iter().zip(scaled.iter()).map(|(w, s)| w * s).sum::<f64>()
+    }
+
+    /// そろえる前の数に掛ける形に戻す。(定数, [掛ける数0, 掛ける数1]) を返す（人が読むため）
+    fn unscaled(&self) -> (f64, [f64; FEATURE_COUNT]) {
+        let weights: [f64; FEATURE_COUNT] = std::array::from_fn(|k| self.weights[k] / self.deviations[k]);
+        let constant = self.bias - (0..FEATURE_COUNT).map(|k| weights[k] * self.means[k]).sum::<f64>();
+        (constant, weights)
+    }
+}
+
+/// 最急降下法で線形回帰を学ぶ
+/// 1. 今の重みで全部の組を予測し、答えとの差（誤差）を出す
+/// 2. 「誤差の 2 乗の平均」が小さくなる向き（勾配の逆）に、重みを少しずつ動かす
+/// 3. これを epochs 回くり返す
+fn train_linear(xs: &[[f64; FEATURE_COUNT]], ys: &[f64], epochs: usize, learning_rate: f64) -> Linear {
+    let count = xs.len() as f64; // as f64 は、整数を小数の数に変える
+    let means: [f64; FEATURE_COUNT] = std::array::from_fn(|k| xs.iter().map(|x| x[k]).sum::<f64>() / count);
+    let deviations: [f64; FEATURE_COUNT] = std::array::from_fn(|k| {
+        let variance = xs.iter().map(|x| (x[k] - means[k]).powi(2)).sum::<f64>() / count;
+        // ばらつきが 0（全部同じ値）だと 0 で割ってしまうので、そのときは 1 で割る
+        if variance > 0.0 { variance.sqrt() } else { 1.0 }
+    });
+    let mut model = Linear { weights: [0.0; FEATURE_COUNT], bias: 0.0, means, deviations };
+    // そろえた数は毎回同じなので、先に作っておく
+    let scaled: Vec<[f64; FEATURE_COUNT]> = xs.iter().map(|x| model.scale(x)).collect();
+
+    for _ in 0..epochs {
+        let mut weight_gradients = [0.0; FEATURE_COUNT];
+        let mut bias_gradient = 0.0;
+        for (s, y) in scaled.iter().zip(ys) {
+            let prediction = model.bias + (0..FEATURE_COUNT).map(|k| model.weights[k] * s[k]).sum::<f64>();
+            let error = prediction - y;
+            // 誤差の 2 乗の平均を、それぞれの重みで微分したもの（の、2 を除いた形）
+            for k in 0..FEATURE_COUNT {
+                weight_gradients[k] += error * s[k] / count;
+            }
+            bias_gradient += error / count;
+        }
+        for k in 0..FEATURE_COUNT {
+            model.weights[k] -= learning_rate * weight_gradients[k];
+        }
+        model.bias -= learning_rate * bias_gradient;
+    }
+    model
+}
+
+/// 予測と答えの差（の大きさ）の平均。秒で、外れの大きさが分かる
+/// impl Fn(&Row) -> f64 は「Row を受け取って f64 を返す関数なら何でも」という意味。予測の仕方を差し替えて比べるため
+fn mean_absolute_error(rows: &[&Row], predict: impl Fn(&Row) -> f64) -> f64 {
+    rows.iter().map(|row| (predict(row) - row.seconds).abs()).sum::<f64>() / rows.len() as f64
+}
+
+/// 走行の名前の並びのうち、新しい方から TEST_RIDE_COUNT 本を試す用にする
+/// 同じ走行の隣どうしの組はほとんど同じなので、組ごとではなく走行ごとに分ける
+fn test_rides(rows: &[Row]) -> Vec<String> {
+    let mut rides: Vec<String> = rows.iter().map(|row| row.ride.clone()).collect();
+    // 名前は「日付-時刻」なので、並べ替えれば古い順になる。dedup は隣どうしの重なりを消す
+    rides.sort();
+    rides.dedup();
+    let start = rides.len().saturating_sub(TEST_RIDE_COUNT); // saturating_sub は、0 より下にならない引き算
+    rides[start..].to_vec()
+}
+
+/// train のコマンド。古い走行で線形回帰を学び、新しい走行で「距離 ÷ 速さ」と比べる
+fn run_train(path: &str) -> Result<()> {
+    let rows: Vec<Row> = read_rows(path)?.into_iter().filter(|row| row.speed >= MINIMUM_SPEED).collect();
+    let test = test_rides(&rows);
+    // partition は、条件で 2 つに分ける（true の方, false の方）
+    let (test_rows, train_rows): (Vec<&Row>, Vec<&Row>) = rows.iter().partition(|row| test.contains(&row.ride));
+    if train_rows.is_empty() || test_rows.is_empty() {
+        bail!("学ぶ用か試す用の組がありません（走行が {} 本より多く要ります）", TEST_RIDE_COUNT);
+    }
+
+    let xs: Vec<[f64; FEATURE_COUNT]> = train_rows.iter().map(|row| features(row.remaining, row.speed)).collect();
+    let ys: Vec<f64> = train_rows.iter().map(|row| row.seconds).collect();
+    let model = train_linear(&xs, &ys, 2000, 0.1);
+    let (constant, weights) = model.unscaled();
+    let average = ys.iter().sum::<f64>() / ys.len() as f64;
+
+    println!("学ぶ用 {} 組（{} 本）、試す用 {} 組（新しい方から {} 本）", train_rows.len(), count_rides(&train_rows), test_rows.len(), test.len());
+    println!("学んだ式: 秒 = {constant:.1} + {:.4} × 残り(m) + {:.3} × 残り÷速さ", weights[0], weights[1]);
+    println!();
+    println!("平均の外れ（秒）     学ぶ用   試す用");
+    // クロージャ（|row| …）を並べて、同じ測り方で比べる
+    let predictors: [(&str, Box<dyn Fn(&Row) -> f64>); 3] = [
+        ("いつも平均を言う", Box::new(|_row: &Row| average)),
+        ("距離 ÷ 速さ", Box::new(|row: &Row| row.remaining / row.speed)),
+        ("線形回帰", Box::new(|row: &Row| model.predict(&features(row.remaining, row.speed)))),
+    ];
+    for (name, predict) in &predictors {
+        println!(
+            "{name:<12} {:>8.1} {:>8.1}",
+            mean_absolute_error(&train_rows, predict),
+            mean_absolute_error(&test_rows, predict)
+        );
+    }
+    Ok(())
+}
+
+/// 組の並びに、走行が何本あるか
+fn count_rides(rows: &[&Row]) -> usize {
+    let mut rides: Vec<&str> = rows.iter().map(|row| row.ride.as_str()).collect();
+    rides.sort();
+    rides.dedup();
+    rides.len()
+}
+
 /// ファイルの道筋から、走行の名前（2026-12-02-105633 など）を取り出す
 fn ride_name(path: &str) -> &str {
     Path::new(path)
@@ -331,7 +517,7 @@ fn ride_name(path: &str) -> &str {
 fn main() -> Result<()> {
     // 引数を全部取る。args[0] はプログラム自身の名前、args[1] がコマンド、その後ろがファイル
     let args: Vec<String> = std::env::args().collect();
-    let usage = "使い方: ride-review check <記録>... / ride-review samples <記録>...";
+    let usage = "使い方: ride-review check <記録>... / ride-review samples <記録>... / ride-review train <組の CSV>";
     let command = args.get(1).context(usage)?;
     let paths = &args[2..];
     if paths.is_empty() {
@@ -342,6 +528,7 @@ fn main() -> Result<()> {
     match command.as_str() {
         "check" => run_check(paths),
         "samples" => run_samples(paths),
+        "train" => run_train(&paths[0]),
         other => bail!("{other} は知らないコマンドです（{usage}）"),
     }
 }
@@ -566,5 +753,82 @@ mod tests {
 
         // 確かめ
         assert_eq!(sample, Err(Skip::TooFar));
+    }
+
+    /// テスト用の組
+    fn row(ride: &str, remaining: f64, speed: f64, seconds: f64) -> Row {
+        Row { ride: ride.to_string(), remaining, speed, seconds }
+    }
+
+    #[test]
+    fn 組の1行を読む() {
+        // 準備
+        let line = "2026-01-01-000000,180.0,5.00,24.5";
+
+        // 実行
+        let parsed = parse_row(line).unwrap();
+
+        // 確かめ
+        assert_eq!(parsed, row("2026-01-01-000000", 180.0, 5.0, 24.5));
+    }
+
+    #[test]
+    fn 項目の数が違う行は読めない() {
+        // 準備
+        let line = "2026-01-01-000000,180.0,5.00";
+
+        // 実行
+        let parsed = parse_row(line);
+
+        // 確かめ
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn 新しい方の走行を試す用にする() {
+        // 準備（並びは古い順とは限らない）
+        let rows = vec![
+            row("2026-01-03-000000", 1.0, 1.0, 1.0),
+            row("2026-01-01-000000", 1.0, 1.0, 1.0),
+            row("2026-01-02-000000", 1.0, 1.0, 1.0),
+            row("2026-01-03-000000", 1.0, 1.0, 1.0),
+        ];
+
+        // 実行
+        let test = test_rides(&rows);
+
+        // 確かめ
+        assert_eq!(test, vec!["2026-01-02-000000", "2026-01-03-000000"]);
+    }
+
+    #[test]
+    fn 平均の外れを測る() {
+        // 準備
+        let a = row("r", 0.0, 1.0, 10.0);
+        let b = row("r", 0.0, 1.0, 20.0);
+
+        // 実行（いつも 12 秒と言う）
+        let error = mean_absolute_error(&[&a, &b], |_row| 12.0);
+
+        // 確かめ（外れは 2 秒と 8 秒）
+        assert_eq!(error, 5.0);
+    }
+
+    #[test]
+    fn 線形回帰は直線の答えをほぼそのまま学ぶ() {
+        // 準備（答え = 3 + 2 × 数0 + 0.5 × 数1）
+        let xs: Vec<[f64; FEATURE_COUNT]> =
+            (0..50).map(|i| [i as f64, ((i * 7) % 13) as f64 * 10.0]).collect();
+        let ys: Vec<f64> = xs.iter().map(|x| 3.0 + 2.0 * x[0] + 0.5 * x[1]).collect();
+
+        // 実行
+        let model = train_linear(&xs, &ys, 2000, 0.1);
+
+        // 確かめ
+        let (constant, weights) = model.unscaled();
+        assert!((constant - 3.0).abs() < 1e-6, "定数 {constant}");
+        assert!((weights[0] - 2.0).abs() < 1e-6, "掛ける数0 {}", weights[0]);
+        assert!((weights[1] - 0.5).abs() < 1e-6, "掛ける数1 {}", weights[1]);
+        assert!((model.predict(&[10.0, 20.0]) - 33.0).abs() < 1e-6);
     }
 }
