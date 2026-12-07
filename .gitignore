@@ -22,3 +22,7 @@ app/assets/map/
 # 秘密の値・手元だけの設定
 .env*
 .claude/settings.local.json
+
+# Rustのビルドで作られるもの
+target/
+
